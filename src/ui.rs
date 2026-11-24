@@ -3,14 +3,15 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Clear, ListState, Paragraph, Widget};
 
 use crate::account::BROWSERS;
 use crate::analysis::{Analyzer, Band, SENS_MAX, SLICE_HZ, SLICES, slice_hz};
 use crate::effects::{Fx, PRESETS};
 use crate::preview::{self, Slot};
 use crate::textinput::TextInput;
-use crate::youtube::{Entry, Kind};
+use crate::votes::Votes;
+use crate::youtube::{Details, Entry, Kind};
 use crate::{AccountUi, App, Focus, FxPage, RES_STEPS, Renderer, Tab};
 use ratatui::layout::Position;
 
@@ -22,6 +23,13 @@ const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Narrower lists than this get no preview pane.
 const PREVIEW_MIN_WIDTH: u16 = 90;
+
+/// Narrowest grid card, in cells (the gap to the next card not counted).
+const CARD_MIN_WIDTH: u16 = 26;
+/// Text rows under a card's thumbnail: two of title, channel, numbers, votes.
+const CARD_TEXT_ROWS: u16 = 5;
+const SELECTED_BG: Color = Color::Rgb(70, 10, 20);
+const LIKE: Color = Color::Rgb(80, 200, 120);
 
 /// Width of the effects side menu.
 const FX_MENU_WIDTH: u16 = 34;
@@ -111,6 +119,8 @@ pub fn fit(area: Rect, aspect: f64, max_width: u16) -> (usize, usize) {
 pub fn draw(f: &mut Frame, app: &mut App) {
     // Click targets are set again by whatever gets drawn this frame.
     app.fx_button = None;
+    app.channel_button = None;
+    app.preview_text = None;
     app.bypass_button = None;
     app.dimmer_button = None;
     app.brighter_button = None;
@@ -131,7 +141,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let waiting = (app.show_video && loading).then(|| "buffering".to_string());
     // Overlays hide the preview image, which would cover their background.
     if waiting.is_some() || app.busy.is_some() || app.account_ui.is_some() || app.show_help {
-        app.preview_image = None;
+        app.images.clear();
     }
     if let Some(msg) = app.busy.as_ref().or(waiting.as_ref()) {
         let spin = SPINNER[(app.ticks / 2) as usize % SPINNER.len()];
@@ -289,6 +299,7 @@ fn draw_browser(f: &mut Frame, app: &mut App) {
         ]),
         None => hints(&[
             ("enter", "play/open"),
+            ("c", "channel"),
             ("r", "radio"),
             ("a", "queue"),
             ("S", "shuffle all"),
@@ -486,14 +497,12 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, border: Style) {
         return;
     }
 
-    let items: Vec<ListItem> = view.entries.iter().map(|e| entry_item(e, None)).collect();
-    let list_widget = List::new(items)
-        .block(block)
-        .highlight_style(Style::new().bg(Color::Rgb(70, 10, 20)))
-        .highlight_symbol("▶ ");
-    // Render with a copy of the selection state; the original stays borrowed by `items`.
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    // Draw with a copy of the visible entries and the selection; the cards need `app`.
     let mut state = view.state.clone();
-    f.render_stateful_widget(list_widget, area, &mut state);
+    let entries = view.entries.clone();
+    draw_grid(f, app, inner, &entries, &mut state, None);
     let view = app.tabs[app.tab as usize]
         .last_mut()
         .expect("tab stacks are never empty");
@@ -518,59 +527,237 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect, border: Style) {
         return;
     }
     let playing = app.active.then_some(q.pos);
-    let items: Vec<ListItem> = q
-        .items
-        .iter()
-        .enumerate()
-        .map(|(i, e)| entry_item(e, Some(playing == Some(i))))
-        .collect();
+    let entries = q.items.clone();
     if app.queue_state.selected().is_none() {
         app.queue_state.select(Some(q.pos));
     }
-    let list_widget = List::new(items)
-        .block(block)
-        .highlight_style(Style::new().bg(Color::Rgb(70, 10, 20)))
-        .highlight_symbol("▶ ");
-    f.render_stateful_widget(list_widget, area, &mut app.queue_state);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let mut state = app.queue_state.clone();
+    draw_grid(f, app, inner, &entries, &mut state, playing);
+    app.queue_state = state;
 }
 
-/// One list row. `playing` is Some for queue rows (marks the current video).
-fn entry_item(e: &Entry, playing: Option<bool>) -> ListItem<'_> {
-    let mut spans = Vec::new();
-    match playing {
-        Some(true) => spans.push(Span::styled("♪ ", Style::new().fg(ACCENT).bold())),
-        Some(false) => spans.push(Span::raw("  ")),
-        None => {}
+/// Cards in rows: thumbnail, title, channel, numbers and the like ratio. Scrolls by
+/// whole rows to keep the selection in view; `state`'s offset is the first card shown.
+/// `playing` marks the queue's current video.
+fn draw_grid(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    entries: &[Entry],
+    state: &mut ListState,
+    playing: Option<usize>,
+) {
+    let cols = ((area.width + 1) / (CARD_MIN_WIDTH + 1)).max(1);
+    let card_w = ((area.width + 1) / cols).saturating_sub(1).max(1);
+    // Thumbnails at 16:9 in pixels, but never so tall that no card fits.
+    let thumb_h = ((card_w as f64 * 9.0 / 16.0 / app.cell_aspect).round() as u16)
+        .min(area.height.saturating_sub(CARD_TEXT_ROWS));
+    let card_h = thumb_h + CARD_TEXT_ROWS;
+    let rows = ((area.height + 1) / (card_h + 1)).max(1);
+    let (cols_n, rows_n) = (cols as usize, rows as usize);
+    app.grid = (cols_n, rows_n);
+
+    let sel = state
+        .selected()
+        .unwrap_or(0)
+        .min(entries.len().saturating_sub(1));
+    let total_rows = entries.len().div_ceil(cols_n);
+    let mut first = state.offset() / cols_n;
+    let sel_row = sel / cols_n;
+    if sel_row < first {
+        first = sel_row;
+    } else if sel_row >= first + rows_n {
+        first = sel_row + 1 - rows_n;
+    }
+    first = first.min(total_rows.saturating_sub(rows_n));
+    *state.offset_mut() = first * cols_n;
+
+    let shown = entries
+        .iter()
+        .enumerate()
+        .skip(first * cols_n)
+        .take(rows_n * cols_n);
+    for (i, e) in shown {
+        let slot = i - first * cols_n;
+        let (r, c) = ((slot / cols_n) as u16, (slot % cols_n) as u16);
+        let rect = Rect {
+            x: area.x + c * (card_w + 1),
+            y: area.y + r * (card_h + 1),
+            width: card_w,
+            height: card_h,
+        }
+        .intersection(area);
+        draw_card(f, app, e, rect, thumb_h, i == sel, playing == Some(i));
+    }
+}
+
+/// One grid card. The thumbnail fills the top `thumb_h` rows (avatars and odd shapes
+/// are centered in it); the selection colours the text rows, never the image, which
+/// a sixel image would hide.
+fn draw_card(
+    f: &mut Frame,
+    app: &mut App,
+    e: &Entry,
+    rect: Rect,
+    thumb_h: u16,
+    selected: bool,
+    playing: bool,
+) {
+    if thumb_h >= 2 {
+        let size = match e.kind {
+            Kind::Channel => preview::SQUARE,
+            _ => preview::WIDE,
+        };
+        let room = Rect {
+            height: thumb_h,
+            ..rect
+        };
+        let img = fit_cells(room, size.0 as f64 / size.1 as f64, app.cell_aspect);
+        draw_thumbnail(f, app, e, img, size);
+    }
+    let text = Rect {
+        y: rect.y + thumb_h,
+        height: rect.height.saturating_sub(thumb_h),
+        ..rect
+    };
+    let width = text.width as usize;
+    let bg = if selected { SELECTED_BG } else { Color::Reset };
+    f.render_widget(Block::new().bg(bg), text);
+
+    let mut title = Vec::new();
+    if playing {
+        title.push(Span::styled("♪ ", Style::new().fg(ACCENT).bold()));
+    } else if selected {
+        title.push(Span::styled("▶ ", Style::new().fg(ACCENT).bold()));
     }
     match e.kind {
         Kind::Video => {}
         // Not ☰: Unicode 16 made the trigrams wide, and terminals disagree on that.
-        Kind::Playlist => spans.push(Span::styled("≡ ", Style::new().fg(ACCENT))),
-        Kind::Channel => spans.push(Span::styled("◉ ", Style::new().fg(CHANNEL))),
+        Kind::Playlist => title.push(Span::styled("≡ ", Style::new().fg(ACCENT))),
+        Kind::Channel => title.push(Span::styled("◉ ", Style::new().fg(CHANNEL))),
     }
-    spans.push(Span::styled(
+    title.push(Span::styled(
         e.title.as_str(),
         Style::new().fg(Color::White).bold(),
     ));
-    if !e.channel.is_empty() {
-        spans.push(Span::styled(
-            format!("  {}", e.channel),
-            Style::new().fg(CHANNEL),
-        ));
-    }
-    if let Some(d) = e.duration {
-        spans.push(Span::styled(
-            format!("  {}", fmt_time(d)),
-            Style::new().fg(Color::Gray),
-        ));
+    f.render_widget(
+        Paragraph::new(Line::from(title)).wrap(ratatui::widgets::Wrap { trim: true }),
+        Rect {
+            height: text.height.min(2),
+            ..text
+        },
+    );
+
+    let video = e.kind == Kind::Video && crate::youtube::is_video_id(&e.target);
+    let details = if video {
+        app.detail_wants.push(e.target.clone());
+        match app.details.get(&e.target) {
+            Some(Slot::Ready(d)) => Some(d),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut lines = Vec::new();
+    // Channel on the left, length on the right.
+    let length = e
+        .duration
+        .map(|d| format!(" {}", fmt_time(d)))
+        .unwrap_or_default();
+    let room = width.saturating_sub(length.chars().count());
+    let who = if e.kind != Kind::Channel && !e.channel.is_empty() {
+        Span::styled(truncate(&e.channel, room), Style::new().fg(CHANNEL))
+    } else if let Some(handle) = &e.meta.handle {
+        Span::styled(truncate(handle, room), Style::new().fg(DIM))
+    } else {
+        Span::raw("")
+    };
+    let pad = room.saturating_sub(who.width());
+    lines.push(Line::from(vec![
+        who,
+        Span::raw(" ".repeat(pad)),
+        Span::styled(length, Style::new().fg(Color::Gray)),
+    ]));
+
+    let mut stats = Vec::new();
+    if e.meta.live {
+        stats.push("● LIVE".to_string());
     }
     if let Some(v) = e.views {
-        spans.push(Span::styled(
-            format!("  {} views", fmt_count(v)),
-            Style::new().fg(DIM),
-        ));
+        stats.push(format!("{} views", fmt_count(v)));
     }
-    ListItem::new(Line::from(spans))
+    if let Some(w) = e.meta.watching {
+        stats.push(format!("{} watching", fmt_count(w)));
+    }
+    if let Some(n) = e.meta.followers {
+        stats.push(format!("{} subs", fmt_count(n)));
+    }
+    if let Some(day) = details.and_then(|d| d.uploaded) {
+        stats.push(fmt_age(day, true));
+    }
+    lines.push(Line::styled(
+        truncate(&stats.join(" · "), width),
+        Style::new().fg(Color::Gray),
+    ));
+
+    if video {
+        app.vote_wants.push(e.target.clone());
+        lines.push(match app.votes.get(&e.target) {
+            Some(Slot::Ready(v)) => votes_line(*v, width),
+            Some(Slot::Loading) | None => Line::styled("…", Style::new().fg(DIM)),
+            Some(Slot::Failed) => Line::default(),
+        });
+    }
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect {
+            y: text.y + 2,
+            height: text.height.saturating_sub(2),
+            ..text
+        },
+    );
+}
+
+/// `▲12K ━━━━━━━━──── 96%`: likes and a bar of the like share (green) against the
+/// estimated dislikes (red).
+fn votes_line(v: Votes, width: usize) -> Line<'static> {
+    let Some(ratio) = v.ratio() else {
+        return Line::styled("no votes", Style::new().fg(DIM));
+    };
+    let likes = format!("▲{} ", fmt_count(v.likes));
+    let pct = format!(" {:.0}%", ratio * 100.0);
+    let bar_w = width
+        .saturating_sub(likes.chars().count() + pct.chars().count())
+        .min(16);
+    let lit = ((ratio * bar_w as f64).round() as usize).min(bar_w);
+    Line::from(vec![
+        Span::styled(likes, Style::new().fg(LIKE)),
+        Span::styled("━".repeat(lit), Style::new().fg(LIKE)),
+        Span::styled("━".repeat(bar_w - lit), Style::new().fg(ACCENT)),
+        Span::styled(pct, Style::new().fg(Color::Gray)),
+    ])
+}
+
+/// `s` cut to `width` cells, with an ellipsis when it was longer.
+fn truncate(s: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if Span::raw(s).width() <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// The selected entry's thumbnail and details, to the right of the list.
@@ -590,6 +777,26 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(e) = entry.cloned() else {
         return;
     };
+    if app.preview_for.as_deref() != Some(e.target.as_str()) {
+        app.preview_for = Some(e.target.clone());
+        app.preview_scroll = 0;
+    }
+    let video = e.kind == Kind::Video && crate::youtube::is_video_id(&e.target);
+    if video {
+        // Ahead of the cards: the pane's video is the one being looked at.
+        app.detail_wants.insert(0, e.target.clone());
+        app.vote_wants.insert(0, e.target.clone());
+    }
+    let details = match app.details.get(&e.target) {
+        Some(Slot::Ready(d)) if video => Some(d.clone()),
+        _ => None,
+    };
+    let votes = match app.votes.get(&e.target) {
+        Some(Slot::Ready(v)) if video => Some(*v),
+        _ => None,
+    };
+    let loading =
+        video && details.is_none() && !matches!(app.details.get(&e.target), Some(Slot::Failed));
 
     // Thumbnail on top, at most half the pane, keeping its aspect ratio.
     let size = match e.kind {
@@ -627,10 +834,62 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(hint).fg(DIM), hint_row);
         text_area.height -= 1;
     }
-    f.render_widget(
-        Paragraph::new(preview_lines(&e)).wrap(ratatui::widgets::Wrap { trim: true }),
-        text_area,
-    );
+    // The channel button, right above the hint.
+    if e.kind != Kind::Playlist && text_area.height > 2 {
+        let name = if e.kind == Kind::Channel || e.channel.is_empty() {
+            "channel".to_string()
+        } else {
+            e.channel.clone()
+        };
+        let label = format!(
+            " c  {} ",
+            truncate(
+                &format!("open {name}"),
+                (text_area.width as usize).saturating_sub(6)
+            )
+        );
+        let button = Rect {
+            y: text_area.bottom() - 1,
+            width: (Span::raw(&label).width() as u16).min(text_area.width),
+            height: 1,
+            ..text_area
+        };
+        f.render_widget(
+            Paragraph::new(label).style(
+                Style::new()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(40, 60, 110))
+                    .bold(),
+            ),
+            button,
+        );
+        app.channel_button = Some(button);
+        text_area.height -= 2;
+    }
+    // The text scrolls with the mouse wheel; the thumbnail above stays put.
+    let text = Paragraph::new(preview_lines(&e, details.as_ref(), votes, loading))
+        .wrap(ratatui::widgets::Wrap { trim: true });
+    let total = text.line_count(text_area.width) as u16;
+    let max = total.saturating_sub(text_area.height);
+    app.preview_scroll = app.preview_scroll.min(max);
+    app.preview_text = Some(text_area);
+    f.render_widget(text.scroll((app.preview_scroll, 0)), text_area);
+    // Where the view is in the text, on the pane's right border.
+    if max > 0 && text_area.height > 0 {
+        let x = text_area.right();
+        let pos = (app.preview_scroll as u32 * (text_area.height as u32 - 1) / max as u32) as u16;
+        for i in 0..text_area.height {
+            let (mark, color) = if i == pos {
+                ("┃", ACCENT)
+            } else {
+                ("│", DIM)
+            };
+            f.render_widget(
+                Paragraph::new(mark).fg(color),
+                Rect::new(x, text_area.y + i, 1, 1),
+            );
+        }
+    }
 }
 
 /// The thumbnail in `rect`: pixels for the graphics renderer (drawn by main after
@@ -638,12 +897,12 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_thumbnail(f: &mut Frame, app: &mut App, e: &Entry, rect: Rect, size: (usize, usize)) {
     let url = e.thumbnail_url();
     if let Some(url) = &url {
-        app.preview_want = Some((url.clone(), size));
+        app.thumb_wants.push((url.clone(), size));
     }
     let placeholder = match url.as_deref().map(|u| (u, app.thumbs.get(u))) {
         Some((url, Some(Slot::Ready(t)))) => {
             if app.renderer == Renderer::Graphics {
-                app.preview_image = Some((rect, url.to_string()));
+                app.images.push((rect, url.to_string()));
             } else {
                 let (w, h) = (rect.width as usize, rect.height as usize * 2);
                 let data = preview::resample(&t.data, t.w, t.h, w, h);
@@ -663,42 +922,89 @@ fn draw_thumbnail(f: &mut Frame, app: &mut App, e: &Entry, rect: Rect, size: (us
     );
 }
 
-/// Kind badge, title, channel, numbers and description.
-fn preview_lines(e: &Entry) -> Vec<Line<'_>> {
+/// Kind badge, title, channel, numbers and description, and for videos what their own
+/// page adds (`details`, once loaded): upload date, likes, comments, tags and the whole
+/// description.
+fn preview_lines(
+    e: &Entry,
+    details: Option<&Details>,
+    votes: Option<Votes>,
+    loading: bool,
+) -> Vec<Line<'static>> {
     let (label, color) = match e.kind {
         Kind::Video => ("VIDEO", Color::Gray),
         Kind::Playlist => ("PLAYLIST", ACCENT),
         Kind::Channel => ("CHANNEL", CHANNEL),
     };
-    let mut badge = vec![Span::styled(
-        format!(" {label} "),
-        Style::new().fg(Color::Black).bg(color).bold(),
-    )];
+    let tag = |text: String, fg: Color, bg: Color| {
+        Span::styled(format!(" {text} "), Style::new().fg(fg).bg(bg).bold())
+    };
+    let mut badge = vec![tag(label.into(), Color::Black, color)];
     if e.meta.live {
         badge.push(Span::raw(" "));
-        badge.push(Span::styled(
-            " ● LIVE ",
-            Style::new().fg(Color::White).bg(ACCENT).bold(),
-        ));
+        badge.push(tag("● LIVE".into(), Color::White, ACCENT));
+    }
+    if let Some(d) = details {
+        if let Some(c) = &d.category {
+            badge.push(Span::raw(" "));
+            badge.push(tag(c.clone(), Color::White, Color::Rgb(50, 50, 62)));
+        }
+        if let Some(a) = &d.availability {
+            badge.push(Span::raw(" "));
+            badge.push(tag(
+                a.to_uppercase(),
+                Color::Black,
+                Color::Rgb(230, 180, 60),
+            ));
+        }
+        if d.age_limit > 0 {
+            badge.push(Span::raw(" "));
+            badge.push(tag(format!("{}+", d.age_limit), Color::White, ACCENT));
+        }
     }
     let mut lines = vec![
         Line::from(badge),
         Line::raw(""),
-        Line::styled(e.title.as_str(), Style::new().fg(Color::White).bold()),
+        Line::styled(e.title.clone(), Style::new().fg(Color::White).bold()),
     ];
 
     let mut who = Vec::new();
     if e.kind != Kind::Channel && !e.channel.is_empty() {
-        who.push(Span::styled(e.channel.as_str(), Style::new().fg(CHANNEL)));
+        who.push(Span::styled(e.channel.clone(), Style::new().fg(CHANNEL)));
     }
-    if let Some(handle) = &e.meta.handle {
+    if let Some(handle) = e
+        .meta
+        .handle
+        .as_ref()
+        .or(details.and_then(|d| d.handle.as_ref()))
+    {
         if !who.is_empty() {
             who.push(Span::raw("  "));
         }
-        who.push(Span::styled(handle.as_str(), Style::new().fg(DIM)));
+        who.push(Span::styled(handle.clone(), Style::new().fg(DIM)));
+    }
+    if let Some(n) = e.meta.followers.or(details.and_then(|d| d.followers)) {
+        who.push(Span::styled(
+            format!("  {} subscribers", fmt_count(n)),
+            Style::new().fg(DIM),
+        ));
     }
     if !who.is_empty() {
         lines.push(Line::from(who));
+    }
+    lines.push(Line::raw(""));
+
+    let gray = Style::new().fg(Color::Gray);
+    if let Some((y, m, d)) = details.and_then(|d| d.uploaded) {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let month = MONTHS.get(m as usize - 1).copied().unwrap_or("?");
+        lines.push(Line::from(vec![
+            Span::styled("uploaded  ", Style::new().fg(DIM)),
+            Span::styled(format!("{d} {month} {y}"), Style::new().fg(Color::White)),
+            Span::styled(format!("  ({})", fmt_age((y, m, d), false)), gray),
+        ]));
     }
 
     let mut stats = Vec::new();
@@ -711,23 +1017,108 @@ fn preview_lines(e: &Entry) -> Vec<Line<'_>> {
     if let Some(w) = e.meta.watching {
         stats.push(format!("{} watching", fmt_count(w)));
     }
-    if let Some(n) = e.meta.followers {
+    if let Some(c) = details.and_then(|d| d.comments) {
+        stats.push(format!("{} comments", fmt_count(c)));
+    }
+    if let Some(n) = details.map(|d| d.chapters).filter(|n| *n > 0) {
+        stats.push(format!("{n} chapters"));
+    }
+    if e.kind == Kind::Channel
+        && let Some(n) = e.meta.followers
+    {
         stats.push(format!("{} subscribers", fmt_count(n)));
     }
     if !stats.is_empty() {
-        lines.push(Line::styled(
-            stats.join(" · "),
-            Style::new().fg(Color::Gray),
-        ));
+        lines.push(Line::styled(stats.join(" · "), gray));
     }
-    if let Some(d) = &e.meta.description {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            d.as_str(),
-            Style::new().fg(Color::Rgb(150, 150, 165)),
-        ));
+
+    // Likes from the vote API, else from the video page; dislikes only from the API.
+    match (votes, details.and_then(|d| d.likes)) {
+        (Some(v), _) if v.ratio().is_some() => {
+            let mut line = votes_line(v, 44);
+            line.spans.insert(
+                1,
+                Span::styled(
+                    format!("▼{} ", fmt_count(v.dislikes)),
+                    Style::new().fg(ACCENT),
+                ),
+            );
+            lines.push(line);
+        }
+        (_, Some(likes)) => lines.push(Line::styled(
+            format!("▲{} likes", fmt_count(likes)),
+            Style::new().fg(LIKE),
+        )),
+        _ => {}
+    }
+
+    if let Some(d) = details.filter(|d| !d.tags.is_empty()) {
+        let mut tags: Vec<String> = Vec::new();
+        for t in &d.tags {
+            let t = format!("#{}", t.replace(' ', ""));
+            if !tags.iter().any(|seen| seen.eq_ignore_ascii_case(&t)) {
+                tags.push(t);
+            }
+        }
+        lines.push(Line::styled(tags.join(" "), Style::new().fg(CHANNEL)));
+    }
+    if loading {
+        lines.push(Line::styled("loading details…", Style::new().fg(DIM)));
+    }
+
+    let desc = Style::new().fg(Color::Rgb(150, 150, 165));
+    match details {
+        Some(d) if !d.description.is_empty() => {
+            lines.push(Line::raw(""));
+            lines.extend(d.description.iter().map(|l| Line::styled(l.clone(), desc)));
+        }
+        _ => {
+            if let Some(d) = &e.meta.description {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(d.clone(), desc));
+            }
+        }
     }
     lines
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil((y, m, d): (i32, u32, u32)) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn today() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (secs / 86_400) as i64
+}
+
+/// How long ago `day` was: "3 weeks ago", or "3w ago" when `short`.
+fn fmt_age(day: (i32, u32, u32), short: bool) -> String {
+    age_between(days_from_civil(day), today(), short)
+}
+
+fn age_between(then: i64, now: i64, short: bool) -> String {
+    let days = (now - then).max(0);
+    let (n, long, abbr) = match days {
+        0 => return "today".into(),
+        1..=6 => (days, "day", "d"),
+        7..=30 => (days / 7, "week", "w"),
+        31..=364 => ((days / 30).max(1), "month", "mo"),
+        _ => (days / 365, "year", "y"),
+    };
+    if short {
+        format!("{n}{abbr} ago")
+    } else {
+        format!("{n} {long}{} ago", if n == 1 { "" } else { "s" })
+    }
 }
 
 /// One line at the bottom of the browser while something plays in the background.
@@ -1623,15 +2014,19 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ),
             ("/ or i", "search (ctrl-t: videos / playlists / channels)"),
             ("enter", "play video / open playlist or channel"),
-            ("esc / bksp / h", "back out of a playlist or channel"),
-            ("j/k ↑/↓", "move selection (pgup/pgdn, g/G)"),
+            (
+                "esc / bksp",
+                "back out of a playlist / channel (← at left edge)",
+            ),
+            ("hjkl / arrows", "move in the grid (pgup/pgdn, g/G)"),
+            ("c", "open the channel of the selected video"),
             ("r", "radio from the selected video"),
             ("R", "radio from a random video in this list"),
             ("S", "shuffle-play this list"),
             ("a", "add the selected video to the queue"),
             ("x", "remove from the queue / forget from history"),
             ("u", "reload this list"),
-            ("p", "preview pane on / off (wide terminals)"),
+            ("p", "preview pane on / off (mouse wheel scrolls its text)"),
             ("L", "YouTube account (sign in / out)"),
             ("v", "back to the playing video"),
             ("space / n / N", "pause, next, previous while playing"),
@@ -1833,6 +2228,20 @@ impl Widget for HalfBlocks<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_ages() {
+        assert_eq!(days_from_civil((1970, 1, 1)), 0);
+        assert_eq!(days_from_civil((2024, 10, 31)), 20_027);
+        assert_eq!(days_from_civil((2000, 3, 1)), 11_017);
+        let d = days_from_civil((2024, 10, 31));
+        assert_eq!(age_between(d, d, false), "today");
+        assert_eq!(age_between(d, d + 1, false), "1 day ago");
+        assert_eq!(age_between(d, d + 15, true), "2w ago");
+        assert_eq!(age_between(d, d + 90, false), "3 months ago");
+        assert_eq!(age_between(d, d + 800, true), "2y ago");
+        assert_eq!(age_between(d + 5, d, true), "today");
+    }
 
     /// The text of screen row `y` of `buf` within `area`.
     fn row(buf: &Buffer, area: Rect, y: u16) -> String {

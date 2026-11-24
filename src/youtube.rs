@@ -162,9 +162,18 @@ fn merge_cookies(current: &str, before: &str, after: &str) -> Option<String> {
 /// A yt-dlp command for `target`, signed in only when the target is YouTube itself, so
 /// account cookies never go to other sites. Keep the CookieCopy alive while it runs.
 fn yt_dlp(target: &str) -> Result<(Command, Option<CookieCopy>)> {
+    yt_dlp_as(target, true)
+}
+
+/// Like `yt_dlp`; `signed_in: false` leaves the account out even for YouTube.
+fn yt_dlp_as(target: &str, signed_in: bool) -> Result<(Command, Option<CookieCopy>)> {
     let mut cmd = Command::new("yt-dlp");
     cmd.stdin(Stdio::null());
-    let auth = AUTH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let auth = if signed_in {
+        AUTH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    } else {
+        None
+    };
     let mut copy = None;
     if is_youtube_target(target) {
         match auth {
@@ -327,6 +336,8 @@ pub struct Meta {
     pub followers: Option<u64>,
     /// The channel's @handle.
     pub handle: Option<String>,
+    /// The uploader's channel page (videos and playlists), when the listing names it.
+    pub channel_url: Option<String>,
 }
 
 impl Entry {
@@ -485,6 +496,8 @@ struct FlatEntry {
     concurrent_view_count: Option<f64>,
     channel_follower_count: Option<f64>,
     uploader_id: Option<String>,
+    channel_url: Option<String>,
+    uploader_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -540,10 +553,7 @@ impl FlatEntry {
             }
             let kind = if path.starts_with("playlist?") {
                 Kind::Playlist
-            } else if ["channel/", "@", "c/", "user/"]
-                .iter()
-                .any(|p| path.starts_with(p))
-            {
+            } else if channel_page(&url).is_some() {
                 Kind::Channel
             } else {
                 return None;
@@ -572,6 +582,11 @@ impl FlatEntry {
                     .uploader_id
                     .filter(|h| h.starts_with('@'))
                     .map(|h| clean(&h)),
+                channel_url: self
+                    .channel_url
+                    .or(self.uploader_url)
+                    .as_deref()
+                    .and_then(channel_page),
             },
         })
     }
@@ -593,6 +608,151 @@ struct Format {
     url: String,
     http_headers: Option<HashMap<String, String>>,
     vcodec: Option<String>,
+}
+
+/// `url` if it is a youtube.com channel page (`/channel/…`, `/@…`, `/c/…`, `/user/…`).
+/// The URL goes back into yt-dlp, so anything odd in it is refused.
+pub fn channel_page(url: &str) -> Option<String> {
+    let path = url.strip_prefix(SITE)?;
+    let ok = ["channel/", "@", "c/", "user/"]
+        .iter()
+        .any(|p| path.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+        && url.len() < 512
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| url.to_string())
+}
+
+/// What the preview pane and the cards show beyond the listing: one video's own page.
+#[derive(Debug, Clone, Default)]
+pub struct Details {
+    /// Upload day as (year, month, day).
+    pub uploaded: Option<(i32, u32, u32)>,
+    pub likes: Option<u64>,
+    pub comments: Option<u64>,
+    pub followers: Option<u64>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    /// The whole description, one entry per line.
+    pub description: Vec<String>,
+    pub chapters: usize,
+    pub channel_url: Option<String>,
+    pub handle: Option<String>,
+    pub age_limit: u32,
+    /// "unlisted", "private" and the like; None for public videos.
+    pub availability: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DetailsJson {
+    upload_date: Option<String>,
+    like_count: Option<f64>,
+    comment_count: Option<f64>,
+    channel_follower_count: Option<f64>,
+    #[serde(default)]
+    categories: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    description: Option<String>,
+    #[serde(default)]
+    chapters: Option<Vec<serde_json::Value>>,
+    channel_url: Option<String>,
+    uploader_url: Option<String>,
+    uploader_id: Option<String>,
+    age_limit: Option<f64>,
+    availability: Option<String>,
+}
+
+/// Limits on what's kept of a description.
+const DESCRIPTION_LINES: usize = 80;
+const DESCRIPTION_CHARS: usize = 6000;
+
+impl DetailsJson {
+    fn into_details(self) -> Details {
+        let count = |v: Option<f64>| v.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
+        let mut left = DESCRIPTION_CHARS;
+        let description = self
+            .description
+            .unwrap_or_default()
+            .lines()
+            .take(DESCRIPTION_LINES)
+            .map(|l| {
+                let l: String = clean(l).chars().take(left).collect();
+                left -= l.chars().count();
+                l
+            })
+            .collect::<Vec<_>>();
+        let mut description = description;
+        while description.last().is_some_and(|l| l.trim().is_empty()) {
+            description.pop();
+        }
+        Details {
+            uploaded: self.upload_date.as_deref().and_then(parse_ymd),
+            likes: count(self.like_count),
+            comments: count(self.comment_count),
+            followers: count(self.channel_follower_count),
+            category: self.categories.first().map(|c| clean(c)),
+            tags: self.tags.iter().take(12).map(|t| clean(t)).collect(),
+            description,
+            chapters: self.chapters.map_or(0, |c| c.len()),
+            channel_url: self
+                .channel_url
+                .or(self.uploader_url)
+                .as_deref()
+                .and_then(channel_page),
+            handle: self
+                .uploader_id
+                .filter(|h| h.starts_with('@'))
+                .map(|h| clean(&h)),
+            age_limit: count(self.age_limit).unwrap_or(0) as u32,
+            availability: self
+                .availability
+                .filter(|a| a != "public")
+                .map(|a| clean(&a).replace('_', " ")),
+        }
+    }
+}
+
+/// `YYYYMMDD` as (year, month, day).
+fn parse_ymd(s: &str) -> Option<(i32, u32, u32)> {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d) = (
+        s[..4].parse().ok()?,
+        s[4..6].parse().ok()?,
+        s[6..].parse().ok()?,
+    );
+    ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some((y, m, d))
+}
+
+/// One video's details from its page, without resolving streams (about a second).
+pub fn details(id: &str) -> Result<Details> {
+    if !is_video_id(id) {
+        bail!("not a video id");
+    }
+    let url = format!("{SITE}watch?v={id}");
+    let (mut cmd, _cookies) = yt_dlp(&url)?;
+    let out = cmd
+        .args([
+            "--skip-download",
+            "--dump-json",
+            "--no-warnings",
+            "--no-playlist",
+        ])
+        // The player and stream manifests aren't needed for the page's details.
+        .args([
+            "--extractor-args",
+            "youtube:player_skip=js,configs;skip=dash,hls,translated_subs",
+        ])
+        .args(["--ignore-no-formats-error", "--", &url])
+        .stderr(Stdio::null())
+        .output()
+        .context("could not run yt-dlp")?;
+    if !out.status.success() {
+        bail!("details lookup failed");
+    }
+    let json: DetailsJson = serde_json::from_slice(&out.stdout).context("bad details reply")?;
+    Ok(json.into_details())
 }
 
 pub fn is_video_id(id: &str) -> bool {
@@ -695,10 +855,28 @@ pub fn radio(seed: &Entry, limit: usize) -> Result<Vec<Entry>> {
 
 /// Resolve a video page URL into direct media stream URLs that ffmpeg can read.
 pub fn resolve(url: &str, max_height: usize) -> Result<StreamInfo> {
+    let signed_in = AUTH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    match resolve_as(url, max_height, true) {
+        // Signed-in requests need yt-dlp to solve YouTube's JavaScript challenge; when its
+        // solver breaks on a new YouTube player, they get no video formats at all, while
+        // signed-out requests still do. Retry signed out (fine for public videos).
+        Err(e) if signed_in && is_no_formats(&e.to_string()) => {
+            resolve_as(url, max_height, false).map_err(|_| e)
+        }
+        other => other,
+    }
+}
+
+/// yt-dlp found nothing playable (only storyboard images).
+fn is_no_formats(err: &str) -> bool {
+    err.contains("Requested format is not available") || err.contains("Only images are available")
+}
+
+fn resolve_as(url: &str, max_height: usize, signed_in: bool) -> Result<StreamInfo> {
     // Best video up to `max_height` (skipping AV1, which is slow to decode) plus best audio.
     let h = max_height;
     let format = format!("bv*[height<={h}][vcodec!^=av01]+ba/bv*[height<={h}]+ba/b[height<={h}]/b");
-    let (mut cmd, _cookies) = yt_dlp(url)?;
+    let (mut cmd, _cookies) = yt_dlp_as(url, signed_in)?;
     let out = cmd
         .args(["-J", "--no-playlist", "--no-warnings", "-f", &format, "--"])
         .arg(url)
@@ -801,6 +979,50 @@ pub fn is_safe_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_formats_errors_are_recognised() {
+        assert!(is_no_formats(
+            "yt-dlp: ERROR: [youtube] Zl-wYoEPOKE: Requested format is not available. Use --list-formats"
+        ));
+        assert!(!is_no_formats("yt-dlp: ERROR: Video unavailable"));
+    }
+
+    #[test]
+    fn channel_pages_are_validated() {
+        assert!(channel_page("https://www.youtube.com/@INEXED").is_some());
+        assert!(channel_page("https://www.youtube.com/channel/UCC--Uf_xQNlCcbJEWF6Ijjg").is_some());
+        assert!(channel_page("https://www.youtube.com/@").is_none());
+        assert!(channel_page("https://evil.example/@x").is_none());
+        assert!(channel_page("https://www.youtube.com/watch?v=x").is_none());
+        assert!(channel_page("https://www.youtube.com/@a b").is_none());
+    }
+
+    #[test]
+    fn details_are_parsed_and_cleaned() {
+        let json = r#"{"upload_date":"20241031","like_count":26467,"comment_count":891,
+            "channel_follower_count":48800,"categories":["Music"],"tags":["a","b"],
+            "description":"line one\n\u001b[31mred\n\n","chapters":[{},{}],
+            "channel_url":"https://www.youtube.com/channel/UCx","uploader_id":"@x",
+            "age_limit":18,"availability":"needs_auth"}"#;
+        let d: DetailsJson = serde_json::from_str(json).unwrap();
+        let d = d.into_details();
+        assert_eq!(d.uploaded, Some((2024, 10, 31)));
+        assert_eq!(
+            (d.likes, d.comments, d.followers),
+            (Some(26467), Some(891), Some(48800))
+        );
+        assert_eq!(d.category.as_deref(), Some("Music"));
+        assert_eq!(d.description, ["line one", "[31mred"]);
+        assert_eq!(d.chapters, 2);
+        assert_eq!(
+            d.channel_url.as_deref(),
+            Some("https://www.youtube.com/channel/UCx")
+        );
+        assert_eq!(d.age_limit, 18);
+        assert_eq!(d.availability.as_deref(), Some("needs auth"));
+        assert_eq!(parse_ymd("2024130x"), None);
+    }
 
     #[test]
     fn clean_strips_escape_sequences() {

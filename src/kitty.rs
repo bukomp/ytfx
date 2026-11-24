@@ -3,7 +3,7 @@
 //! kitty itself gets frames through POSIX shared memory, so only a short escape sequence
 //! goes through the tty; other terminals that speak the protocol get base64 inline data.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io::{self, Write};
 
@@ -11,7 +11,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ratatui::layout::Rect;
 
+use crate::graphics::Still;
+
 const IMAGE_ID: u32 = 7331;
+/// Still images get ids from here up, one per image on screen.
+const STILL_IDS: u32 = 10_000;
 /// Shared memory objects we created recently. kitty unlinks each one after reading it; we
 /// unlink stragglers ourselves so a terminal that never reads them can't leak memory.
 const SHM_KEEP: usize = 60;
@@ -28,8 +32,11 @@ pub struct Kitty {
     counter: u64,
     recent: VecDeque<CString>,
     shown: bool,
-    /// The still image on screen (see `draw_still`) and where.
-    still: Option<(u64, Rect)>,
+    /// Still images on screen (see `draw_stills`): (key, where) -> image id.
+    stills: HashMap<(u64, Rect), u32>,
+    /// Ids that may still be on screen after a clear: deleted before the next draw.
+    stale: Vec<u32>,
+    next_still: u32,
 }
 
 impl Kitty {
@@ -54,7 +61,9 @@ impl Kitty {
             counter: 0,
             recent: VecDeque::new(),
             shown: false,
-            still: None,
+            stills: HashMap::new(),
+            stale: Vec::new(),
+            next_still: 0,
         }
     }
 
@@ -67,10 +76,59 @@ impl Kitty {
         w: usize,
         h: usize,
     ) -> io::Result<()> {
-        self.still = None;
+        self.clear_stills(out)?;
+        self.send(out, IMAGE_ID, rect, data, w, h)?;
+        self.shown = true;
+        Ok(())
+    }
+
+    /// Show still images (`(key, rect, rgb, size)`, `key` unique per image), replacing
+    /// the video and any other stills. An image already on screen at the same place is
+    /// not sent again.
+    pub fn draw_stills(&mut self, out: &mut impl Write, images: &[Still]) -> io::Result<()> {
+        if self.shown {
+            write!(out, "\x1b_Ga=d,d=I,i={IMAGE_ID},q=2\x1b\\")?;
+            self.shown = false;
+        }
+        for id in self.stale.drain(..) {
+            write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
+        }
+        let gone: Vec<(u64, Rect)> = self
+            .stills
+            .keys()
+            .filter(|(key, rect)| !images.iter().any(|i| i.0 == *key && i.1 == *rect))
+            .copied()
+            .collect();
+        for place in gone {
+            if let Some(id) = self.stills.remove(&place) {
+                write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
+            }
+        }
+        for &(key, rect, data, (w, h)) in images {
+            if self.stills.contains_key(&(key, rect)) {
+                continue;
+            }
+            self.next_still = (self.next_still + 1) % 1_000_000;
+            let id = STILL_IDS + self.next_still;
+            self.send(out, id, rect, data, w, h)?;
+            self.stills.insert((key, rect), id);
+        }
+        Ok(())
+    }
+
+    /// Transmit and place one image as `id`, replacing what that id showed.
+    fn send(
+        &mut self,
+        out: &mut impl Write,
+        id: u32,
+        rect: Rect,
+        data: &[u8],
+        w: usize,
+        h: usize,
+    ) -> io::Result<()> {
         // z=-1 puts the image under text, so overlays drawn by ratatui stay readable.
         let ctrl = format!(
-            "a=T,f=24,s={w},v={h},i={IMAGE_ID},p=1,c={},r={},C=1,z=-1,q=2",
+            "a=T,f=24,s={w},v={h},i={id},p=1,c={},r={},C=1,z=-1,q=2",
             rect.width, rect.height
         );
         write!(out, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
@@ -80,7 +138,6 @@ impl Kitty {
                 Ok(name) => {
                     let name = B64.encode(name.as_bytes());
                     write!(out, "\x1b_G{ctrl},t=s;{name}\x1b\\")?;
-                    self.shown = true;
                     return Ok(());
                 }
                 // No usable shared memory: fall back to inline data for good.
@@ -100,36 +157,25 @@ impl Kitty {
             out.write_all(chunk)?;
             out.write_all(b"\x1b\\")?;
         }
-        self.shown = true;
         Ok(())
     }
 
-    /// Like `draw`, for an image that doesn't change: it is only sent when `key` (unique
-    /// per image) or `rect` differ from what is already on screen.
-    pub fn draw_still(
-        &mut self,
-        out: &mut impl Write,
-        rect: Rect,
-        data: &[u8],
-        (w, h): (usize, usize),
-        key: u64,
-    ) -> io::Result<()> {
-        if self.still == Some((key, rect)) {
-            return Ok(());
+    fn clear_stills(&mut self, out: &mut impl Write) -> io::Result<()> {
+        self.forget();
+        for id in self.stale.drain(..) {
+            write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
         }
-        self.draw(out, rect, data, w, h)?;
-        self.still = Some((key, rect));
         Ok(())
     }
 
     /// The screen was cleared, which may have removed the image: send it again next time.
     pub fn forget(&mut self) {
-        self.still = None;
+        self.stale.extend(self.stills.drain().map(|(_, id)| id));
     }
 
     /// Remove the image (leaving the player, opening an overlay).
     pub fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
-        self.still = None;
+        self.clear_stills(out)?;
         if self.shown {
             write!(out, "\x1b_Ga=d,d=I,i={IMAGE_ID},q=2\x1b\\")?;
             self.shown = false;

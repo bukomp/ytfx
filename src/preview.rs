@@ -1,8 +1,10 @@
-//! Thumbnails for the browser's preview pane. ffmpeg fetches and decodes each image on a
+//! Thumbnails for the browser's grid and preview pane. ffmpeg fetches and decodes each image on a
 //! background thread into raw RGB at a fixed size; a small cache keeps recent ones.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -10,12 +12,12 @@ use anyhow::{Context, Result, bail};
 /// Decode sizes: 16:9 for video and playlist thumbnails, square for channel avatars.
 pub const WIDE: (usize, usize) = (320, 180);
 pub const SQUARE: (usize, usize) = (176, 176);
-/// Images kept in memory (about 170 KB each).
-const CACHE: usize = 64;
+/// Images kept in memory (about 170 KB each): a few screens of grid cards.
+const CACHE: usize = 160;
 /// Fetches running at once.
-const MAX_JOBS: usize = 3;
-/// How long the selection must stay put before its thumbnail is fetched, so scrolling
-/// through a list doesn't start a download per row.
+const MAX_JOBS: usize = 6;
+/// How long what's on screen must stay put before anything is fetched for it, so
+/// scrolling through a list doesn't start a download per row.
 const SETTLE: Duration = Duration::from_millis(120);
 
 pub struct Thumb {
@@ -26,69 +28,113 @@ pub struct Thumb {
     pub h: usize,
 }
 
-pub enum Slot {
+impl Thumb {
+    pub fn new(data: Vec<u8>, (w, h): (usize, usize)) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Thumb {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            data,
+            w,
+            h,
+        }
+    }
+}
+
+pub enum Slot<T> {
     Loading,
-    Ready(Thumb),
+    Ready(T),
     Failed,
 }
 
-#[derive(Default)]
-pub struct Thumbs {
-    slots: HashMap<String, Slot>,
+pub type Thumbs = Cache<Thumb>;
+
+/// Results of background fetches keyed by a string (a URL, a video id), with a cap on
+/// the jobs running at once and on the results kept.
+pub struct Cache<T> {
+    slots: HashMap<String, Slot<T>>,
     /// Finished slots, oldest first, for eviction.
     order: VecDeque<String>,
     jobs: usize,
-    /// The URL the pane wants and since when.
-    want: Option<(String, Instant)>,
-    next_id: u64,
+    max_jobs: usize,
+    cap: usize,
+    /// What the screen wants (a hash of the keys) and since when.
+    want: Option<(u64, Instant)>,
 }
 
-impl Thumbs {
-    pub fn get(&self, url: &str) -> Option<&Slot> {
-        self.slots.get(url)
+impl Default for Cache<Thumb> {
+    fn default() -> Self {
+        Cache::new(CACHE, MAX_JOBS)
     }
+}
 
-    /// Called every frame with the image the pane shows (None: no pane). Returns the URL
-    /// to fetch now, once the selection has settled and a job slot is free.
-    pub fn poll(&mut self, url: Option<&str>, now: Instant) -> Option<String> {
-        let Some(url) = url.filter(|u| !self.slots.contains_key(*u)) else {
-            self.want = None;
-            return None;
-        };
-        match &self.want {
-            Some((u, since)) if u == url => {
-                if now.duration_since(*since) < SETTLE || self.jobs >= MAX_JOBS {
-                    return None;
-                }
-                self.want = None;
-                self.jobs += 1;
-                self.slots.insert(url.to_string(), Slot::Loading);
-                Some(url.to_string())
-            }
-            _ => {
-                self.want = Some((url.to_string(), now));
-                None
-            }
+impl<T> Cache<T> {
+    pub fn new(cap: usize, max_jobs: usize) -> Self {
+        Cache {
+            slots: HashMap::new(),
+            order: VecDeque::new(),
+            jobs: 0,
+            max_jobs,
+            cap,
+            want: None,
         }
     }
 
-    pub fn done(&mut self, url: String, size: (usize, usize), result: Result<Vec<u8>>) {
+    pub fn get(&self, key: &str) -> Option<&Slot<T>> {
+        self.slots.get(key)
+    }
+
+    /// Called every frame with the keys on screen, most wanted first. Once they have
+    /// stayed the same for a moment, returns the ones to fetch now (as many as there are
+    /// free job slots); each is marked loading.
+    pub fn poll<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a str>,
+        now: Instant,
+    ) -> Vec<String> {
+        let keys: Vec<&str> = keys.into_iter().collect();
+        let mut h = DefaultHasher::new();
+        keys.hash(&mut h);
+        let hash = h.finish();
+        let missing: Vec<&str> = keys
+            .into_iter()
+            .filter(|k| !self.slots.contains_key(*k))
+            .collect();
+        if missing.is_empty() {
+            self.want = None;
+            return Vec::new();
+        }
+        match self.want {
+            Some((wanted, since)) if wanted == hash => {
+                if now.duration_since(since) < SETTLE {
+                    return Vec::new();
+                }
+            }
+            _ => {
+                self.want = Some((hash, now));
+                return Vec::new();
+            }
+        }
+        let mut start = Vec::new();
+        for key in missing {
+            if self.jobs >= self.max_jobs {
+                break;
+            }
+            self.jobs += 1;
+            self.slots.insert(key.to_string(), Slot::Loading);
+            start.push(key.to_string());
+        }
+        start
+    }
+
+    pub fn done(&mut self, key: String, result: Result<T>) {
         self.jobs = self.jobs.saturating_sub(1);
         let slot = match result {
-            Ok(data) => {
-                self.next_id += 1;
-                Slot::Ready(Thumb {
-                    id: self.next_id,
-                    data,
-                    w: size.0,
-                    h: size.1,
-                })
-            }
+            Ok(value) => Slot::Ready(value),
             Err(_) => Slot::Failed,
         };
-        self.slots.insert(url.clone(), slot);
-        self.order.push_back(url);
-        while self.order.len() > CACHE {
+        self.slots.insert(key.clone(), slot);
+        self.order.push_back(key);
+        while self.order.len() > self.cap {
             if let Some(old) = self.order.pop_front() {
                 self.slots.remove(&old);
             }
@@ -157,28 +203,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fetch_waits_for_the_selection_to_settle() {
-        let mut t = Thumbs::default();
+    fn fetch_waits_for_the_screen_to_settle() {
+        let mut t: Cache<u8> = Cache::new(8, 2);
         let t0 = Instant::now();
-        assert_eq!(t.poll(Some("a"), t0), None);
-        // Moving on restarts the wait.
-        assert_eq!(t.poll(Some("b"), t0 + SETTLE), None);
-        assert_eq!(t.poll(Some("b"), t0 + SETTLE * 2), Some("b".into()));
-        // Loading: not fetched again.
-        assert_eq!(t.poll(Some("b"), t0 + SETTLE * 4), None);
-        t.done("b".into(), (1, 1), Ok(vec![1, 2, 3]));
-        assert!(matches!(t.get("b"), Some(Slot::Ready(th)) if th.data == [1, 2, 3]));
-        assert_eq!(t.poll(Some("b"), t0 + SETTLE * 5), None);
+        assert!(t.poll(["a"], t0).is_empty());
+        // Scrolling on restarts the wait.
+        assert!(t.poll(["b", "c", "d"], t0 + SETTLE).is_empty());
+        // Settled: as many as there are job slots, in order.
+        assert_eq!(t.poll(["b", "c", "d"], t0 + SETTLE * 2), ["b", "c"]);
+        // Loading ones aren't fetched again; the rest wait for a free slot.
+        assert!(t.poll(["b", "c", "d"], t0 + SETTLE * 4).is_empty());
+        t.done("b".into(), Ok(7));
+        assert!(matches!(t.get("b"), Some(Slot::Ready(7))));
+        assert_eq!(t.poll(["b", "c", "d"], t0 + SETTLE * 5), ["d"]);
+        t.done("c".into(), Err(anyhow::anyhow!("x")));
+        t.done("d".into(), Ok(1));
+        assert!(t.poll(["b", "c", "d"], t0 + SETTLE * 9).is_empty());
     }
 
     #[test]
     fn cache_evicts_oldest() {
-        let mut t = Thumbs::default();
-        for i in 0..=CACHE {
-            t.done(i.to_string(), (1, 1), Err(anyhow::anyhow!("x")));
+        let mut t: Cache<u8> = Cache::new(4, 1);
+        for i in 0..=4 {
+            t.done(i.to_string(), Err(anyhow::anyhow!("x")));
         }
         assert!(t.get("0").is_none());
-        assert!(t.get(&CACHE.to_string()).is_some());
+        assert!(t.get("4").is_some());
     }
 
     #[test]

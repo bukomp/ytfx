@@ -6,6 +6,7 @@ A terminal YouTube browser. It searches with `yt-dlp` (no API key), plays the vi
 
 - Rust toolchain
 - `yt-dlp` and `ffmpeg` on `PATH` (`brew install yt-dlp ffmpeg`)
+- `curl` on `PATH` for the like/dislike counts on the grid cards (optional; macOS and most Linux systems have it)
 - A truecolor terminal (kitty, WezTerm, iTerm2, Ghostty, ...)
 - Optional: a GPU with Vulkan (Linux) or Metal (macOS) drivers. Without one, the effects run on the CPU.
 
@@ -51,17 +52,18 @@ Browser:
 | `t` | In results on the search tab: cycle videos / playlists / channels |
 | `1` `2` `3` `4` `5` `6` | Search, home, subscriptions, library, queue, history tab |
 | `tab` / `shift-tab` | Next / previous tab (in the search box, `tab` moves to the results) |
-| `j` `k` / `down` `up` | Move selection |
-| `PgUp` `PgDn` | Move selection by 10 |
+| `h` `j` `k` `l` / arrows | Move in the grid |
+| `PgUp` `PgDn` | Move selection by one screen |
 | `g` `G` / `Home` `End` | First / last item |
-| `esc` / `backspace` / `h` / `left` | Go back out of a playlist or channel |
+| `esc` / `backspace` | Go back out of a playlist or channel (`h` / `left` too, from the leftmost column) |
+| `c` | Open the channel of the selected video's uploader (or click the button in the preview pane) |
 | `r` | Start radio from the selected video |
 | `R` | Start radio from a random video in this list |
 | `S` | Shuffle-play this list |
 | `a` | Add the selected video to the queue |
 | `x` | Remove the selected item (queue and history tabs) |
 | `u` | Reload this list |
-| `p` | Show or hide the preview pane (thumbnail and details of the selected row; needs a list at least 90 columns wide) |
+| `p` | Show or hide the preview pane (thumbnail and details of the selected card; needs a grid at least 90 columns wide) |
 | `L` | YouTube account (sign in / out) |
 | `v` | Back to the playing video |
 | `space` | Pause / resume while playing |
@@ -243,9 +245,19 @@ YouTube can rate-limit or flag accounts that tools like yt-dlp use. A secondary 
 
 `--cookies <file>` and `--cookies-from-browser <name>` apply to one session only. They are not saved.
 
+## The grid
+
+Lists show as a grid of cards: thumbnail, title, channel, length, views, how long ago the video was uploaded, and the likes and the like/dislike ratio as a bar (green likes, red dislikes). The card count per row follows the terminal width. Thumbnails load in the background for the cards on screen.
+
+The preview pane adds what the video's own page has: category, upload date, subscribers, comments, chapters, likes and dislikes, tags, the full description, and an "unlisted" or age-limit badge when one applies. Its button (or `c`) opens the uploader's channel. The mouse wheel over the text scrolls it, while the thumbnail stays at the top; a marker on the pane's right edge shows where you are, and a new selection starts at the top again.
+
+YouTube listings have no upload date, so ytfx looks up each video on screen with a short `yt-dlp` run (no streams, about a second each, 3 at a time; results are kept for the session). These lookups go only to YouTube, signed in like the rest of ytfx.
+
+YouTube does not publish dislikes, so ytfx gets the counts from the [Return YouTube Dislike](https://returnyoutubedislike.com) API (`returnyoutubedislikeapi.com`), with `curl`. Likes are YouTube's own numbers. Dislikes are that API's estimate. ytfx sends only the video id of each card on screen. It sends no cookies and no account data. Without `curl`, or when the API does not answer, cards show no vote line.
+
 ## Search kinds, queue and radio
 
-Search finds videos, playlists or channels. Cycle the kind with `ctrl-t` in the search box, or `t` in the results. Enter on a playlist or channel opens it as a list. `esc`, `backspace`, `h` or `left` goes back.
+Search finds videos, playlists or channels. Cycle the kind with `ctrl-t` in the search box, or `t` in the results. Enter on a playlist or channel opens it as a list. `esc` or `backspace` goes back (`h` or `left` too, from the leftmost column).
 
 Enter on a video in a feed, playlist or channel plays through that list. A video from plain search results or history plays alone. `a` adds the selected video to the queue, `S` shuffle-plays the current list, and `x` removes an item on the queue tab.
 
@@ -335,7 +347,8 @@ Video frames are scheduled against the audio clock (samples actually played, min
 - `src/graphics.rs`: picks between the kitty and sixel output
 - `src/kitty.rs`: kitty graphics protocol output (shared memory or inline base64)
 - `src/sixel.rs`: sixel output (terminal probe, resampling, dithering, encoder)
-- `src/ui.rs`: ratatui rendering (browser, HUD, effects menu, help, account dialog) and the half-block video widget
+- `src/votes.rs`: like/dislike counts from the Return YouTube Dislike API
+- `src/ui.rs`: ratatui rendering (browser grid, HUD, effects menu, help, account dialog) and the half-block video widget
 
 ## Troubleshooting
 

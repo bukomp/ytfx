@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 
+use crate::graphics::Still;
+
 const LEVELS: [usize; 3] = [6, 7, 6];
 const COLORS: usize = LEVELS[0] * LEVELS[1] * LEVELS[2];
 
@@ -76,10 +78,10 @@ fn da1_has_sixel(reply: &[u8]) -> bool {
 }
 
 pub struct Sixel {
-    /// Where the last image went, so main can wipe it when that changes.
-    on_screen: Option<Rect>,
-    /// The still image on screen (see `draw_still`) and where.
-    still: Option<(u64, Rect)>,
+    /// Where images are on screen, so main can wipe them when that changes.
+    on_screen: Vec<Rect>,
+    /// The still images on screen (see `draw_stills`) and where.
+    stills: Vec<(u64, Rect)>,
     lut: Box<[[[u8; 256]; 16]; 3]>,
     idx: Vec<u8>,
     masks: Vec<u8>,
@@ -103,8 +105,8 @@ impl Sixel {
             }
         }
         Sixel {
-            on_screen: None,
-            still: None,
+            on_screen: Vec::new(),
+            stills: Vec::new(),
             lut,
             idx: Vec::new(),
             masks: Vec::new(),
@@ -112,8 +114,8 @@ impl Sixel {
         }
     }
 
-    pub fn on_screen(&self) -> Option<Rect> {
-        self.on_screen
+    pub fn on_screen(&self) -> &[Rect] {
+        &self.on_screen
     }
 
     /// Show an RGB24 `w` x `h` frame stretched over `rect` (in cells of `cell` pixels).
@@ -125,7 +127,20 @@ impl Sixel {
         (w, h): (usize, usize),
         cell: (u16, u16),
     ) -> io::Result<()> {
-        self.still = None;
+        self.stills.clear();
+        self.on_screen.clear();
+        self.put(out, rect, data, (w, h), cell)
+    }
+
+    /// Draw one image at `rect`, leaving the others on screen.
+    fn put(
+        &mut self,
+        out: &mut impl Write,
+        rect: Rect,
+        data: &[u8],
+        (w, h): (usize, usize),
+        cell: (u16, u16),
+    ) -> io::Result<()> {
         let ow = rect.width as usize * cell.0 as usize;
         // Whole sixel bands only: a partial band would spill into the next cell row.
         let oh = rect.height as usize * cell.1 as usize / 6 * 6;
@@ -136,13 +151,14 @@ impl Sixel {
         self.encode(ow, oh);
         write!(out, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
         out.write_all(&self.buf)?;
-        self.on_screen = Some(rect);
+        if !self.on_screen.contains(&rect) {
+            self.on_screen.push(rect);
+        }
         Ok(())
     }
 
-    /// Like `draw`, for an image that doesn't change: it is only sent when `key` (unique
-    /// per image) or `rect` differ from what is already on screen.
-    pub fn draw_still(
+    /// Like `draw`, but an unchanged frame (`key` the same, paused) isn't sent again.
+    pub fn draw_frame(
         &mut self,
         out: &mut impl Write,
         rect: Rect,
@@ -151,18 +167,39 @@ impl Sixel {
         cell: (u16, u16),
         key: u64,
     ) -> io::Result<()> {
-        if self.still == Some((key, rect)) {
+        if self.stills == [(key, rect)] {
             return Ok(());
         }
         self.draw(out, rect, data, size, cell)?;
-        self.still = Some((key, rect));
+        self.stills = vec![(key, rect)];
+        Ok(())
+    }
+
+    /// Show still images (`(key, rect, rgb, size)`, `key` unique per image). Each is
+    /// only sent when it isn't already at that place. Images that should go away can only
+    /// be removed by redrawing their cells: main wipes the screen first (`on_screen`).
+    pub fn draw_stills(
+        &mut self,
+        out: &mut impl Write,
+        images: &[Still],
+        cell: (u16, u16),
+    ) -> io::Result<()> {
+        self.stills
+            .retain(|s| images.iter().any(|i| i.0 == s.0 && i.1 == s.1));
+        for &(key, rect, data, size) in images {
+            if self.stills.contains(&(key, rect)) {
+                continue;
+            }
+            self.put(out, rect, data, size, cell)?;
+            self.stills.push((key, rect));
+        }
         Ok(())
     }
 
     /// The screen was cleared, which removed the image.
     pub fn forget(&mut self) {
-        self.still = None;
-        self.on_screen = None;
+        self.stills.clear();
+        self.on_screen.clear();
     }
 
     /// Bilinear resample to `ow` x `oh` and map each pixel to a palette index.

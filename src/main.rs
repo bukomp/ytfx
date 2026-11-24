@@ -15,6 +15,7 @@ mod settings;
 mod sixel;
 mod textinput;
 mod ui;
+mod votes;
 mod youtube;
 
 use std::io::{BufWriter, Stdout, stdout};
@@ -62,6 +63,11 @@ type Term = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
 const SEARCH_COUNT: usize = 25;
 /// Most entries fetched for a feed, playlist or channel.
 const LIST_LIMIT: usize = 100;
+/// Rows one mouse wheel step scrolls the preview pane's text.
+const PREVIEW_SCROLL: u16 = 3;
+/// Video details kept in memory, and lookups running at once (each is a yt-dlp run).
+const DETAILS_CACHE: usize = 400;
+const DETAILS_JOBS: usize = 3;
 const MIX_LIMIT: usize = 25;
 const SEEK_STEP: f64 = 10.0;
 /// The media "previous" key restarts the video when it is further in than this (seconds);
@@ -358,8 +364,12 @@ enum Msg {
     Listed(u64, Result<Vec<Entry>>),
     Resolved(u64, Result<StreamInfo>),
     Mix(u64, Result<Vec<Entry>>),
-    /// A preview thumbnail: its URL, decode size and pixels.
+    /// A thumbnail: its URL, decode size and pixels.
     Thumb(String, (usize, usize), Result<Vec<u8>>),
+    /// Like and dislike counts for a video id.
+    Votes(String, Result<votes::Votes>),
+    /// Upload date, description and the like for a video id.
+    Details(String, Result<youtube::Details>),
 }
 
 /// The next queued video, resolved ahead of time so it starts without a wait.
@@ -490,10 +500,26 @@ pub struct App {
     /// Preview pane next to the browser lists (when the terminal is wide enough).
     pub show_preview: bool,
     pub thumbs: preview::Thumbs,
-    /// Set by ui::draw: the thumbnail the pane shows and its decode size.
-    pub preview_want: Option<(String, (usize, usize))>,
-    /// Set by ui::draw: where the graphics renderer should put that thumbnail.
-    pub preview_image: Option<(Rect, String)>,
+    pub votes: preview::Cache<votes::Votes>,
+    pub details: preview::Cache<youtube::Details>,
+    /// Set by ui::draw: video ids whose details are on screen, most wanted first.
+    pub detail_wants: Vec<String>,
+    /// Set by ui::draw: the preview pane's "channel" button, for mouse clicks.
+    pub channel_button: Option<Rect>,
+    /// Set by ui::draw: the preview pane's text under the thumbnail, for the mouse wheel.
+    pub preview_text: Option<Rect>,
+    /// Rows the preview pane's text is scrolled by, and the entry it belongs to (a new
+    /// selection starts at the top).
+    pub preview_scroll: u16,
+    pub preview_for: Option<String>,
+    /// Set by ui::draw: the thumbnails on screen and their decode sizes, most wanted first.
+    pub thumb_wants: Vec<(String, (usize, usize))>,
+    /// Set by ui::draw: the video ids on screen whose votes the cards show.
+    pub vote_wants: Vec<String>,
+    /// Set by ui::draw: where the graphics renderer should put thumbnails (by URL).
+    pub images: Vec<(Rect, String)>,
+    /// Set by ui::draw: the browser grid's columns and visible rows, for paging keys.
+    pub grid: (usize, usize),
     pub ticks: u64,
     area: Rect,
     tap: Vec<f32>,
@@ -607,8 +633,17 @@ impl App {
             image_rect: None,
             show_preview: true,
             thumbs: preview::Thumbs::default(),
-            preview_want: None,
-            preview_image: None,
+            votes: votes::cache(),
+            details: preview::Cache::new(DETAILS_CACHE, DETAILS_JOBS),
+            detail_wants: Vec::new(),
+            channel_button: None,
+            preview_text: None,
+            preview_scroll: 0,
+            preview_for: None,
+            thumb_wants: Vec::new(),
+            vote_wants: Vec::new(),
+            images: Vec::new(),
+            grid: (1, 1),
             ticks: 0,
             area: Rect::default(),
             tap: Vec::new(),
@@ -660,7 +695,11 @@ impl App {
                 Msg::Listed(token, result) => self.on_listed(token, result),
                 Msg::Resolved(token, result) => self.on_resolved(token, result),
                 Msg::Mix(token, result) => self.on_mix(token, result),
-                Msg::Thumb(url, size, result) => self.thumbs.done(url, size, result),
+                Msg::Thumb(url, size, result) => self
+                    .thumbs
+                    .done(url, result.map(|data| preview::Thumb::new(data, size))),
+                Msg::Votes(id, result) => self.votes.done(id, result),
+                Msg::Details(id, result) => self.details.done(id, result),
             }
         }
     }
@@ -1315,12 +1354,13 @@ impl App {
         self.ticks += 1;
         self.area = area;
         self.poll_messages();
-        let want = self.preview_want.clone();
-        if let Some(url) = self
-            .thumbs
-            .poll(want.as_ref().map(|w| w.0.as_str()), Instant::now())
-        {
-            let size = want.map_or(preview::WIDE, |w| w.1);
+        let now = Instant::now();
+        let wants = std::mem::take(&mut self.thumb_wants);
+        for url in self.thumbs.poll(wants.iter().map(|w| w.0.as_str()), now) {
+            let size = wants
+                .iter()
+                .find(|w| w.0 == url)
+                .map_or(preview::WIDE, |w| w.1);
             self.spawn(
                 move || {
                     let result = preview::fetch(&url, size);
@@ -1329,6 +1369,29 @@ impl App {
                 |_, (url, size, result)| Msg::Thumb(url, size, result),
             );
         }
+        self.thumb_wants = wants;
+        let ids = std::mem::take(&mut self.vote_wants);
+        for id in self.votes.poll(ids.iter().map(String::as_str), now) {
+            self.spawn(
+                move || {
+                    let result = votes::fetch(&id);
+                    (id, result)
+                },
+                |_, (id, result)| Msg::Votes(id, result),
+            );
+        }
+        self.vote_wants = ids;
+        let ids = std::mem::take(&mut self.detail_wants);
+        for id in self.details.poll(ids.iter().map(String::as_str), now) {
+            self.spawn(
+                move || {
+                    let result = youtube::details(&id);
+                    (id, result)
+                },
+                |_, (id, result)| Msg::Details(id, result),
+            );
+        }
+        self.detail_wants = ids;
         if self.active {
             self.refill_radio();
             self.prefetch_next();
@@ -1736,6 +1799,7 @@ impl App {
         } else {
             self.view().entries.len()
         };
+        let (cols, rows) = (self.grid.0.max(1), self.grid.1.max(1));
         let state = if self.tab == Tab::Queue {
             &mut self.queue_state
         } else {
@@ -1743,12 +1807,22 @@ impl App {
         };
         let sel = state.selected().unwrap_or(0);
         let last = len.saturating_sub(1);
+        let page = cols * rows;
         let mut select = |i: usize| state.select((len > 0).then_some(i.min(last)));
+        let col = sel % cols;
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') => return select(sel.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => return select(sel + 1),
-            KeyCode::PageUp => return select(sel.saturating_sub(10)),
-            KeyCode::PageDown => return select(sel + 10),
+            KeyCode::Up | KeyCode::Char('k') if sel >= cols => return select(sel - cols),
+            KeyCode::Up | KeyCode::Char('k') => return select(sel),
+            // On the last row the move ends on the last card.
+            KeyCode::Down | KeyCode::Char('j') if sel / cols < last / cols => {
+                return select(sel + cols);
+            }
+            KeyCode::Down | KeyCode::Char('j') => return select(sel),
+            KeyCode::Right | KeyCode::Char('l') if col + 1 < cols => return select(sel + 1),
+            // At the left edge, left still backs out of a playlist or channel (below).
+            KeyCode::Left | KeyCode::Char('h') if col > 0 => return select(sel - 1),
+            KeyCode::PageUp => return select(sel.saturating_sub(page)),
+            KeyCode::PageDown => return select(sel + page),
             KeyCode::Home | KeyCode::Char('g') => return select(0),
             KeyCode::End | KeyCode::Char('G') => return select(last),
             _ => {}
@@ -1781,6 +1855,7 @@ impl App {
                 }
             }
             KeyCode::Char('R') => self.random_radio(),
+            KeyCode::Char('c') => self.open_channel(),
             KeyCode::Char('S') => self.shuffle_play(),
             KeyCode::Char('a') => self.enqueue(),
             KeyCode::Char('x') | KeyCode::Delete if self.tab == Tab::Queue => {
@@ -1863,6 +1938,58 @@ impl App {
             }
             _ => self.push_view(entry.title.clone(), entry.list_target()),
         }
+    }
+
+    /// Open the channel of the selected video's uploader (or the selected channel).
+    fn open_channel(&mut self) {
+        let Some(e) = self.selected_entry() else {
+            return;
+        };
+        if e.kind == Kind::Playlist {
+            self.status = Some(("select a video to see its channel".into(), false));
+            return;
+        }
+        let url = match e.kind {
+            Kind::Channel => Some(e.target.clone()),
+            _ => e
+                .meta
+                .channel_url
+                .clone()
+                .or_else(|| match self.details.get(&e.target) {
+                    Some(preview::Slot::Ready(d)) => d.channel_url.clone(),
+                    _ => None,
+                }),
+        };
+        let Some(url) = url else {
+            let msg = match self.details.get(&e.target) {
+                Some(preview::Slot::Failed) => "couldn't find this video's channel",
+                _ => "still looking up the channel: try again in a moment",
+            };
+            // Ask for the details even if the pane and the card are off screen.
+            self.detail_wants.push(e.target.clone());
+            self.status = Some((msg.into(), false));
+            return;
+        };
+        let channel = Entry {
+            kind: Kind::Channel,
+            target: url,
+            title: if e.kind == Kind::Channel || e.channel.is_empty() {
+                e.title.clone()
+            } else {
+                e.channel.clone()
+            },
+            channel: String::new(),
+            duration: None,
+            views: None,
+            meta: Default::default(),
+        };
+        if self.tab == Tab::Queue {
+            // The queue has no list stack: open it from search instead.
+            self.tab = Tab::Search;
+            self.focus = Focus::Results;
+        }
+        self.status = None;
+        self.push_view(channel.title.clone(), channel.list_target());
     }
 
     fn videos_here(&self) -> Vec<Entry> {
@@ -2105,6 +2232,31 @@ impl App {
         }
         if !self.show_video
             && self.account_ui.is_none()
+            && self.preview_text.is_some_and(|r| r.contains(pos))
+        {
+            match m.kind {
+                MouseEventKind::ScrollUp => {
+                    self.preview_scroll = self.preview_scroll.saturating_sub(PREVIEW_SCROLL);
+                    return;
+                }
+                // ui::draw clamps it to the text's length.
+                MouseEventKind::ScrollDown => {
+                    self.preview_scroll = self.preview_scroll.saturating_add(PREVIEW_SCROLL);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !self.show_video
+            && self.account_ui.is_none()
+            && m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.channel_button.is_some_and(|r| r.contains(pos))
+        {
+            self.focus = Focus::Results;
+            return self.open_channel();
+        }
+        if !self.show_video
+            && self.account_ui.is_none()
             && m.kind == MouseEventKind::Down(MouseButton::Left)
             && let Some(r) = self.search_rect
         {
@@ -2342,9 +2494,14 @@ impl App {
             self.queue_state.offset(),
         )
             .hash(&mut h);
-        // The preview pane's text changes with the selection.
+        // The preview pane's text changes with the selection and its scrolling.
         if self.show_preview && !self.show_video {
-            (view.state.selected(), self.queue_state.selected()).hash(&mut h);
+            (
+                view.state.selected(),
+                self.queue_state.selected(),
+                self.preview_scroll,
+            )
+                .hash(&mut h);
         }
         (
             self.busy.is_some(),
@@ -2358,6 +2515,14 @@ impl App {
         )
             .hash(&mut h);
         h.finish()
+    }
+
+    /// Forget what the last frame asked for; ui::draw sets it again.
+    fn clear_wants(&mut self) {
+        self.thumb_wants.clear();
+        self.vote_wants.clear();
+        self.detail_wants.clear();
+        self.images.clear();
     }
 
     fn set_preset(&mut self, i: usize) {
@@ -2412,8 +2577,7 @@ fn run(term: &mut Term, app: &mut App) -> Result<()> {
         // Synchronized output stops the terminal from showing half-drawn frames.
         queue!(term.backend_mut(), BeginSynchronizedUpdate)?;
         app.image_rect = None;
-        app.preview_want = None;
-        app.preview_image = None;
+        app.clear_wants();
         term.draw(|f| ui::draw(f, app))?;
         // ratatui only rewrites cells it thinks changed. Titles with characters whose
         // width the terminal sees differently (ambiguous-width symbols, some emoji) shift
@@ -2423,7 +2587,7 @@ fn run(term: &mut Term, app: &mut App) -> Result<()> {
         let wipe = app
             .graphics
             .as_ref()
-            .is_some_and(|g| g.needs_wipe(image_target(app).map(|t| t.0)));
+            .is_some_and(|g| g.needs_wipe(&image_target(app).rects()));
         if layout != last_layout || wipe {
             last_layout = layout;
             term.clear()?;
@@ -2431,8 +2595,7 @@ fn run(term: &mut Term, app: &mut App) -> Result<()> {
                 g.forget();
             }
             app.image_rect = None;
-            app.preview_want = None;
-            app.preview_image = None;
+            app.clear_wants();
             term.draw(|f| ui::draw(f, app))?;
         }
         draw_image(term, app)?;
@@ -2466,28 +2629,43 @@ fn run(term: &mut Term, app: &mut App) -> Result<()> {
     Ok(())
 }
 
-/// What the graphics renderer shows this frame: where, and whether it is the video
-/// (`None`) or a preview thumbnail.
-fn image_target(app: &App) -> Option<(Rect, Option<&preview::Thumb>)> {
-    let (w, h) = app.frame_dims;
-    if let Some(rect) = app.image_rect
-        && w > 0
-        && app.frame_out.len() >= w * h * 3
-    {
-        return Some((rect, None));
-    }
-    if app.image_rect.is_some() {
-        return None;
-    }
-    let (rect, url) = app.preview_image.as_ref()?;
-    match app.thumbs.get(url) {
-        Some(preview::Slot::Ready(t)) => Some((*rect, Some(t))),
-        _ => None,
+/// What the graphics renderer shows this frame.
+enum ImageTarget<'a> {
+    Video(Rect),
+    /// Thumbnails that have loaded, and where.
+    Stills(Vec<(Rect, &'a preview::Thumb)>),
+}
+
+impl ImageTarget<'_> {
+    fn rects(&self) -> Vec<Rect> {
+        match self {
+            ImageTarget::Video(r) => vec![*r],
+            ImageTarget::Stills(s) => s.iter().map(|s| s.0).collect(),
+        }
     }
 }
 
-/// Graphics renderer: put the processed frame (or the preview thumbnail) where ui::draw
-/// left room for it.
+fn image_target(app: &App) -> ImageTarget<'_> {
+    let (w, h) = app.frame_dims;
+    if let Some(rect) = app.image_rect {
+        if w > 0 && app.frame_out.len() >= w * h * 3 {
+            return ImageTarget::Video(rect);
+        }
+        return ImageTarget::Stills(Vec::new());
+    }
+    let stills = app
+        .images
+        .iter()
+        .filter_map(|(rect, url)| match app.thumbs.get(url) {
+            Some(preview::Slot::Ready(t)) => Some((*rect, t)),
+            _ => None,
+        })
+        .collect();
+    ImageTarget::Stills(stills)
+}
+
+/// Graphics renderer: put the processed frame (or the thumbnails) where ui::draw left
+/// room for them.
 fn draw_image(term: &mut Term, app: &mut App) -> Result<()> {
     let Some(mut graphics) = app.graphics.take() else {
         return Ok(());
@@ -2495,7 +2673,7 @@ fn draw_image(term: &mut Term, app: &mut App) -> Result<()> {
     let out = term.backend_mut();
     let cell = app.cell_px;
     let result = match image_target(app) {
-        Some((rect, None)) => graphics.draw(
+        ImageTarget::Video(rect) => graphics.draw(
             out,
             rect,
             &app.frame_out,
@@ -2503,8 +2681,14 @@ fn draw_image(term: &mut Term, app: &mut App) -> Result<()> {
             cell,
             app.frame_gen,
         ),
-        Some((rect, Some(t))) => graphics.draw_still(out, rect, &t.data, (t.w, t.h), cell, t.id),
-        None => graphics.clear(out),
+        ImageTarget::Stills(s) if s.is_empty() => graphics.clear(out),
+        ImageTarget::Stills(s) => {
+            let images: Vec<_> = s
+                .iter()
+                .map(|(rect, t)| (t.id, *rect, t.data.as_slice(), (t.w, t.h)))
+                .collect();
+            graphics.draw_stills(out, &images, cell)
+        }
     };
     app.graphics = Some(graphics);
     Ok(result?)
