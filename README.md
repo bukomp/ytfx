@@ -107,6 +107,7 @@ Player:
 | `e` | Open / close the effects menu (also the `◂ FX n` button in the HUD) |
 | `-` `+` | Picture darker / brighter, 20% to 200% (also the `−` `+` buttons in the HUD) |
 | `x` | All effects off / on, keeping the picked ones (also the `FX ON` button in the HUD) |
+| `l` | Loop the video: it plays again from the top with no gap, until you turn it off (also the `⟳ LOOP` button in the HUD) |
 | `r` / `R` | Resolution up / down (graphics renderer) |
 | `g` | Switch between pixel graphics and text blocks |
 | `f` | Blurred background around narrow videos on / off |

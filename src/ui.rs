@@ -122,6 +122,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.channel_button = None;
     app.preview_text = None;
     app.bypass_button = None;
+    app.loop_button = None;
     app.dimmer_button = None;
     app.brighter_button = None;
     app.fx_menu_rect = None;
@@ -552,10 +553,17 @@ fn draw_grid(
     let cols = ((area.width + 1) / (CARD_MIN_WIDTH + 1)).max(1);
     let card_w = ((area.width + 1) / cols).saturating_sub(1).max(1);
     // Thumbnails at 16:9 in pixels, but never so tall that no card fits.
-    let thumb_h = ((card_w as f64 * 9.0 / 16.0 / app.cell_aspect).round() as u16)
+    let full_thumb = ((card_w as f64 * 9.0 / 16.0 / app.cell_aspect).round() as u16)
         .min(area.height.saturating_sub(CARD_TEXT_ROWS));
+    // Rows by rounding, not flooring: when a row only just misses (the now-playing line
+    // took the last screen row), shorter thumbnails beat an empty band at the bottom.
+    let rows = ((area.height + 1) as f64 / (full_thumb + CARD_TEXT_ROWS + 1) as f64)
+        .round()
+        .max(1.0) as u16;
+    let thumb_h = ((area.height + 1) / rows)
+        .saturating_sub(CARD_TEXT_ROWS + 1)
+        .min(full_thumb);
     let card_h = thumb_h + CARD_TEXT_ROWS;
-    let rows = ((area.height + 1) / (card_h + 1)).max(1);
     let (cols_n, rows_n) = (cols as usize, rows as usize);
     app.grid = (cols_n, rows_n);
 
@@ -1885,6 +1893,11 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Span::styled(" FX ON ", Style::new().fg(ACCENT).bold())
     };
+    let looper = if app.looping {
+        Span::styled(" ⟳ LOOP ", Style::new().fg(Color::Black).bg(ACCENT).bold())
+    } else {
+        Span::styled(" ⟳ LOOP ", Style::new().fg(DIM).bold())
+    };
     let help = Span::styled("? help ", Style::new().fg(DIM));
     // Brightness: click the minus or plus to step it.
     let step_style = Style::new()
@@ -1905,6 +1918,8 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     let room = (bottom.width as usize).saturating_sub(
         spans.iter().map(Span::width).sum::<usize>()
             + light_w
+            + looper.width()
+            + 1
             + bypass.width()
             + button.width()
             + help.width()
@@ -1926,8 +1941,8 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), bottom);
 
     let (hw, xw, fw) = (help.width(), bypass.width(), button.width());
-    let (dw, lw) = (dimmer.width(), level.width());
-    let bw = (hw + light_w + xw + 1 + fw) as u16;
+    let (dw, lw, ow) = (dimmer.width(), level.width(), looper.width());
+    let bw = (hw + light_w + ow + 1 + xw + 1 + fw) as u16;
     if bottom.width > bw {
         let rect = Rect {
             x: bottom.right() - bw,
@@ -1940,6 +1955,8 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
                 dimmer,
                 level,
                 brighter,
+                Span::raw(" "),
+                looper,
                 Span::raw(" "),
                 bypass,
                 Span::raw(" "),
@@ -1957,8 +1974,13 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
             width: 3,
             ..bottom
         });
-        app.bypass_button = Some(Rect {
+        app.loop_button = Some(Rect {
             x: rect.x + (hw + light_w) as u16,
+            width: ow as u16,
+            ..bottom
+        });
+        app.bypass_button = Some(Rect {
+            x: rect.x + (hw + light_w + ow + 1) as u16,
             width: xw as u16,
             ..bottom
         });
@@ -1986,6 +2008,7 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ("p / P", "next / previous preset"),
             ("e / FX button", "effects menu: pick any of the effects"),
             ("x / FX ON button", "all effects off / on (keeps the picks)"),
+            ("l / LOOP button", "loop the video, no gap at the seam"),
             ("- / + or − +", "picture darker / brighter, 20% to 200%"),
             (
                 "  in the menu",

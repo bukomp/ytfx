@@ -459,6 +459,10 @@ pub struct App {
     pub bypass_button: Option<Rect>,
     /// All effects off: frames show as they come, the picked effects stay picked.
     pub bypass: bool,
+    /// Play the video over and over (kept for the next video too).
+    pub looping: bool,
+    /// The HUD button that turns looping on and off.
+    pub loop_button: Option<Rect>,
     /// Picture brightness in percent, applied after the effects (also with them off).
     pub brightness: u32,
     /// The HUD buttons that make the picture darker and brighter.
@@ -604,6 +608,8 @@ impl App {
             fx_button: None,
             bypass_button: None,
             bypass: false,
+            looping: false,
+            loop_button: None,
             brightness: 100,
             dimmer_button: None,
             brighter_button: None,
@@ -953,6 +959,7 @@ impl App {
             .filter(|&s| info.duration.is_some_and(|d| s < d));
         match Player::new(info, &self.audio, size, self.cfg.fps, start.unwrap_or(0.0)) {
             Ok(p) => {
+                p.set_looping(self.looping);
                 self.remember_played(&p);
                 self.show_now_playing(&p);
                 if let Some(s) = start {
@@ -2057,6 +2064,20 @@ impl App {
         self.status = Some((msg.into(), false));
     }
 
+    /// Play the video over and over, or not.
+    fn toggle_loop(&mut self) {
+        self.looping = !self.looping;
+        if let Some(p) = &self.player {
+            p.set_looping(self.looping);
+        }
+        let msg = if self.looping {
+            "loop on: the video plays over and over"
+        } else {
+            "loop off"
+        };
+        self.status = Some((msg.into(), false));
+    }
+
     /// Make the picture brighter (`up`) or darker by one step, and save it.
     fn step_brightness(&mut self, up: bool) {
         self.brightness = if up {
@@ -2289,6 +2310,9 @@ impl App {
             if self.bypass_button.is_some_and(|r| r.contains(pos)) {
                 return self.toggle_bypass();
             }
+            if self.loop_button.is_some_and(|r| r.contains(pos)) {
+                return self.toggle_loop();
+            }
             if self.dimmer_button.is_some_and(|r| r.contains(pos)) {
                 return self.step_brightness(false);
             }
@@ -2399,6 +2423,7 @@ impl App {
                 return;
             }
             KeyCode::Char('x') => return self.toggle_bypass(),
+            KeyCode::Char('l') => return self.toggle_loop(),
             KeyCode::Char('-') => return self.step_brightness(false),
             KeyCode::Char('=' | '+') => return self.step_brightness(true),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {

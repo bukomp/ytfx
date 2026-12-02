@@ -154,6 +154,9 @@ pub struct AudioQueue {
     pub received: u64,
     /// Last error line ffmpeg printed, if the decoder failed.
     pub error: Option<String>,
+    /// While looping: the frame (counted like `received`, but in frames) at which each
+    /// lap after the first starts, in order.
+    pub lap_starts: Vec<u64>,
 }
 
 pub struct AudioShared {
@@ -175,7 +178,7 @@ pub struct AudioShared {
 }
 
 impl AudioShared {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         AudioShared {
             queue: Mutex::new(AudioQueue::default()),
             played: AtomicU64::new(0),
@@ -201,6 +204,7 @@ impl AudioShared {
         q.done = false;
         q.received = 0;
         q.error = None;
+        q.lap_starts.clear();
         self.played.store(0, Relaxed);
         drop(q);
         *self.tap.lock().unwrap_or_else(|e| e.into_inner()) = Tap::default();
