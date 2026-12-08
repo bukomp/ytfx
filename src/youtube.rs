@@ -861,10 +861,17 @@ pub fn resolve(url: &str, max_height: usize) -> Result<StreamInfo> {
         // solver breaks on a new YouTube player, they get no video formats at all, while
         // signed-out requests still do. Retry signed out (fine for public videos).
         Err(e) if signed_in && is_no_formats(&e.to_string()) => {
-            resolve_as(url, max_height, false).map_err(|_| e)
+            resolve_as(url, max_height, false).map_err(|_| outdated_hint(e))
         }
+        Err(e) if is_no_formats(&e.to_string()) => Err(outdated_hint(e)),
         other => other,
     }
+}
+
+/// No formats at all nearly always means YouTube shipped a player that this yt-dlp can't
+/// solve yet; a newer yt-dlp can.
+fn outdated_hint(e: anyhow::Error) -> anyhow::Error {
+    anyhow!("{e} (yt-dlp is probably outdated: try `brew upgrade yt-dlp` or `yt-dlp -U`)")
 }
 
 /// yt-dlp found nothing playable (only storyboard images).
