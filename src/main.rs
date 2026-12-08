@@ -1,6 +1,7 @@
 mod account;
 mod analysis;
 mod audio;
+mod download;
 mod effects;
 mod gpu;
 mod graphics;
@@ -70,6 +71,8 @@ const DETAILS_CACHE: usize = 400;
 const DETAILS_JOBS: usize = 3;
 const MIX_LIMIT: usize = 25;
 const SEEK_STEP: f64 = 10.0;
+/// How long the HUD shows what a download said.
+const NOTICE_FOR: Duration = Duration::from_secs(6);
 /// The media "previous" key restarts the video when it is further in than this (seconds);
 /// otherwise it goes to the video before.
 const RESTART_WITHIN: f64 = 3.0;
@@ -370,6 +373,17 @@ enum Msg {
     Votes(String, Result<votes::Votes>),
     /// Upload date, description and the like for a video id.
     Details(String, Result<youtube::Details>),
+    /// A download finished: the saved file.
+    Downloaded(u64, Result<std::path::PathBuf>),
+}
+
+/// A download that is running.
+struct Saving {
+    token: u64,
+    /// The page of the video it saves.
+    page: String,
+    what: download::What,
+    job: download::Job,
 }
 
 /// The next queued video, resolved ahead of time so it starts without a wait.
@@ -463,6 +477,12 @@ pub struct App {
     pub looping: bool,
     /// The HUD button that turns looping on and off.
     pub loop_button: Option<Rect>,
+    /// The HUD buttons that save the video and its audio to the downloads folder.
+    pub save_video_button: Option<Rect>,
+    pub save_audio_button: Option<Rect>,
+    downloads: Vec<Saving>,
+    /// What the last download said (message, is_error) and when, for the HUD.
+    notice: Option<(String, bool, Instant)>,
     /// Picture brightness in percent, applied after the effects (also with them off).
     pub brightness: u32,
     /// The HUD buttons that make the picture darker and brighter.
@@ -610,6 +630,10 @@ impl App {
             bypass: false,
             looping: false,
             loop_button: None,
+            save_video_button: None,
+            save_audio_button: None,
+            downloads: Vec::new(),
+            notice: None,
             brightness: 100,
             dimmer_button: None,
             brighter_button: None,
@@ -706,6 +730,7 @@ impl App {
                     .done(url, result.map(|data| preview::Thumb::new(data, size))),
                 Msg::Votes(id, result) => self.votes.done(id, result),
                 Msg::Details(id, result) => self.details.done(id, result),
+                Msg::Downloaded(token, result) => self.on_downloaded(token, result),
             }
         }
     }
@@ -2078,6 +2103,80 @@ impl App {
         self.status = Some((msg.into(), false));
     }
 
+    /// Save the playing video (or just its audio) to the downloads folder, in the
+    /// background.
+    fn download(&mut self, what: download::What) {
+        let Some(p) = &self.player else {
+            return;
+        };
+        let noun = what.noun();
+        if p.duration.is_none() {
+            return self.announce("a live stream can't be saved".into(), true);
+        }
+        let page = p.page.clone();
+        if self
+            .downloads
+            .iter()
+            .any(|d| d.page == page && d.what == what)
+        {
+            return self.announce(format!("already saving this {noun}"), false);
+        }
+        let job = download::Job::default();
+        let token = self.spawn(
+            {
+                let (page, job) = (page.clone(), job.clone());
+                move || download::run(&page, what, &job)
+            },
+            Msg::Downloaded,
+        );
+        self.downloads.push(Saving {
+            token,
+            page,
+            what,
+            job,
+        });
+        let dir = download::dir().map_or_else(|_| "~/Downloads".into(), |d| download::show(&d));
+        self.announce(format!("saving the {noun} to {dir}"), false);
+    }
+
+    fn on_downloaded(&mut self, token: u64, result: Result<std::path::PathBuf>) {
+        self.downloads.retain(|d| d.token != token);
+        match result {
+            Ok(file) => self.announce(format!("saved {}", download::show(&file)), false),
+            Err(e) => self.announce(format!("download failed: {e:#}"), true),
+        }
+    }
+
+    /// Stop the downloads that are still running (on quit).
+    fn cancel_downloads(&mut self) {
+        for d in self.downloads.drain(..) {
+            d.job.cancel();
+        }
+    }
+
+    /// How far the download of the playing video (or of its audio) is, in percent.
+    pub fn download_percent(&self, what: download::What) -> Option<u32> {
+        let page = &self.player.as_ref()?.page;
+        self.downloads
+            .iter()
+            .find(|d| &d.page == page && d.what == what)
+            .map(|d| d.job.percent())
+    }
+
+    /// Tell the user about a download: in the footer, and for a while in the HUD.
+    fn announce(&mut self, msg: String, error: bool) {
+        self.status = Some((msg.clone(), error));
+        self.notice = Some((msg, error, Instant::now()));
+    }
+
+    /// What a download said a moment ago (message, is_error).
+    pub fn notice(&self) -> Option<(&str, bool)> {
+        self.notice
+            .as_ref()
+            .filter(|n| n.2.elapsed() < NOTICE_FOR)
+            .map(|n| (n.0.as_str(), n.1))
+    }
+
     /// Make the picture brighter (`up`) or darker by one step, and save it.
     fn step_brightness(&mut self, up: bool) {
         self.brightness = if up {
@@ -2313,6 +2412,12 @@ impl App {
             if self.loop_button.is_some_and(|r| r.contains(pos)) {
                 return self.toggle_loop();
             }
+            if self.save_video_button.is_some_and(|r| r.contains(pos)) {
+                return self.download(download::What::Video);
+            }
+            if self.save_audio_button.is_some_and(|r| r.contains(pos)) {
+                return self.download(download::What::Audio);
+            }
             if self.dimmer_button.is_some_and(|r| r.contains(pos)) {
                 return self.step_brightness(false);
             }
@@ -2424,6 +2529,8 @@ impl App {
             }
             KeyCode::Char('x') => return self.toggle_bypass(),
             KeyCode::Char('l') => return self.toggle_loop(),
+            KeyCode::Char('d') => return self.download(download::What::Video),
+            KeyCode::Char('D') => return self.download(download::What::Audio),
             KeyCode::Char('-') => return self.step_brightness(false),
             KeyCode::Char('=' | '+') => return self.step_brightness(true),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
@@ -2814,6 +2921,7 @@ fn main() -> Result<()> {
         let _ = std::io::Write::flush(term.backend_mut());
     }
     app.drop_player();
+    app.cancel_downloads();
     drop(app);
     restore_terminal();
     youtube::remove_cookie_copies(true);

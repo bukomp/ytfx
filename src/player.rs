@@ -170,6 +170,8 @@ struct VideoJob {
 }
 
 pub struct Player {
+    /// The video's page, which yt-dlp resolved the streams from.
+    pub page: String,
     pub title: String,
     pub duration: Option<f64>,
     pub aspect: f64,
@@ -201,6 +203,7 @@ impl Player {
         start: f64,
     ) -> Result<Self> {
         let mut p = Player {
+            page: info.page,
             title: info.title,
             duration: info.duration,
             aspect: info.aspect,

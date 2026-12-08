@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, ListState, Paragraph, Widget};
 
 use crate::account::BROWSERS;
 use crate::analysis::{Analyzer, Band, SENS_MAX, SLICE_HZ, SLICES, slice_hz};
+use crate::download;
 use crate::effects::{Fx, PRESETS};
 use crate::preview::{self, Slot};
 use crate::textinput::TextInput;
@@ -123,6 +124,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.preview_text = None;
     app.bypass_button = None;
     app.loop_button = None;
+    app.save_video_button = None;
+    app.save_audio_button = None;
     app.dimmer_button = None;
     app.brighter_button = None;
     app.fx_menu_rect = None;
@@ -1789,10 +1792,19 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     let pos = p.position();
     let icon = if p.paused() { "⏸" } else { "▶" };
     let title: String = p.title.chars().take(48).collect();
-    let left = Span::styled(
-        format!(" {icon} {title} "),
-        Style::new().fg(Color::White).bold(),
-    );
+    // What a download just said takes the title's place for a moment.
+    let left = match app.notice() {
+        Some((msg, error)) => {
+            let room = (top.width as usize / 2).max(48);
+            let msg: String = msg.chars().take(room).collect();
+            let mark = if error { "✗" } else { "↓" };
+            Span::styled(format!(" {mark} {msg} "), Style::new().fg(ACCENT).bold())
+        }
+        None => Span::styled(
+            format!(" {icon} {title} "),
+            Style::new().fg(Color::White).bold(),
+        ),
+    };
     let time = Span::styled(
         match p.duration {
             Some(d) => format!(" {} / {} ", fmt_time(pos), fmt_time(d)),
@@ -1898,6 +1910,18 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Span::styled(" ⟳ LOOP ", Style::new().fg(DIM).bold())
     };
+    // Save the video or its audio; while one downloads, its button shows how far it is.
+    let saver = |what: download::What, name: &str| match app.download_percent(what) {
+        Some(pct) => Span::styled(
+            format!(" ↓ {name} {pct}% "),
+            Style::new().fg(Color::Black).bg(ACCENT).bold(),
+        ),
+        None => Span::styled(format!(" ↓ {name} "), Style::new().fg(Color::Gray).bold()),
+    };
+    let save_video = saver(download::What::Video, "VID");
+    let save_audio = saver(download::What::Audio, "AUD");
+    let (vw, aw) = (save_video.width(), save_audio.width());
+    let save_w = vw + 1 + aw + 1;
     let help = Span::styled("? help ", Style::new().fg(DIM));
     // Brightness: click the minus or plus to step it.
     let step_style = Style::new()
@@ -1918,6 +1942,7 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     let room = (bottom.width as usize).saturating_sub(
         spans.iter().map(Span::width).sum::<usize>()
             + light_w
+            + save_w
             + looper.width()
             + 1
             + bypass.width()
@@ -1942,7 +1967,7 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
 
     let (hw, xw, fw) = (help.width(), bypass.width(), button.width());
     let (dw, lw, ow) = (dimmer.width(), level.width(), looper.width());
-    let bw = (hw + light_w + ow + 1 + xw + 1 + fw) as u16;
+    let bw = (hw + light_w + save_w + ow + 1 + xw + 1 + fw) as u16;
     if bottom.width > bw {
         let rect = Rect {
             x: bottom.right() - bw,
@@ -1955,6 +1980,10 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
                 dimmer,
                 level,
                 brighter,
+                Span::raw(" "),
+                save_video,
+                Span::raw(" "),
+                save_audio,
                 Span::raw(" "),
                 looper,
                 Span::raw(" "),
@@ -1974,13 +2003,23 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
             width: 3,
             ..bottom
         });
-        app.loop_button = Some(Rect {
+        app.save_video_button = Some(Rect {
             x: rect.x + (hw + light_w) as u16,
+            width: vw as u16,
+            ..bottom
+        });
+        app.save_audio_button = Some(Rect {
+            x: rect.x + (hw + light_w + vw + 1) as u16,
+            width: aw as u16,
+            ..bottom
+        });
+        app.loop_button = Some(Rect {
+            x: rect.x + (hw + light_w + save_w) as u16,
             width: ow as u16,
             ..bottom
         });
         app.bypass_button = Some(Rect {
-            x: rect.x + (hw + light_w + ow + 1) as u16,
+            x: rect.x + (hw + light_w + save_w + ow + 1) as u16,
             width: xw as u16,
             ..bottom
         });
@@ -2009,6 +2048,11 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ("e / FX button", "effects menu: pick any of the effects"),
             ("x / FX ON button", "all effects off / on (keeps the picks)"),
             ("l / LOOP button", "loop the video, no gap at the seam"),
+            (
+                "d / ↓ VID",
+                "save the video to ~/Downloads (HUD button too)",
+            ),
+            ("D / ↓ AUD", "save just the audio to ~/Downloads as mp3"),
             ("- / + or − +", "picture darker / brighter, 20% to 200%"),
             (
                 "  in the menu",

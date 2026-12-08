@@ -28,11 +28,15 @@ pub fn set_auth(auth: Option<Auth>) {
     *AUTH.lock().unwrap_or_else(|e| e.into_inner()) = auth;
 }
 
+pub fn signed_in() -> bool {
+    AUTH.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// yt-dlp saves its cookie jar back to the `--cookies` file when it exits (truncate and
 /// rewrite, no locking), so it never gets the saved file: each run reads a private copy
 /// that is deleted afterwards. Cookies YouTube refreshed during the run are merged back
 /// into the saved account file (see `save_back`), which keeps that session alive.
-struct CookieCopy {
+pub(crate) struct CookieCopy {
     path: PathBuf,
     /// The saved file the copy came from, when refreshed cookies should go back into it.
     source: Option<PathBuf>,
@@ -166,7 +170,7 @@ fn yt_dlp(target: &str) -> Result<(Command, Option<CookieCopy>)> {
 }
 
 /// Like `yt_dlp`; `signed_in: false` leaves the account out even for YouTube.
-fn yt_dlp_as(target: &str, signed_in: bool) -> Result<(Command, Option<CookieCopy>)> {
+pub(crate) fn yt_dlp_as(target: &str, signed_in: bool) -> Result<(Command, Option<CookieCopy>)> {
     let mut cmd = Command::new("yt-dlp");
     cmd.stdin(Stdio::null());
     let auth = if signed_in {
@@ -241,7 +245,7 @@ fn password_store(flags: &str) -> Option<String> {
 
 /// A clearer message when yt-dlp could not read the browser's cookies, which it otherwise
 /// only reports as a missing sign-in.
-fn cookie_read_error(stderr: &str) -> Option<&'static str> {
+pub(crate) fn cookie_read_error(stderr: &str) -> Option<&'static str> {
     if stderr.contains("secretstorage not available") {
         return Some(
             "yt-dlp needs the Python `secretstorage` module to read the browser's cookies from \
@@ -471,6 +475,8 @@ pub struct Stream {
 
 #[derive(Debug, Clone)]
 pub struct StreamInfo {
+    /// The page the streams were resolved from.
+    pub page: String,
     pub title: String,
     pub duration: Option<f64>,
     /// width / height of the video
@@ -855,7 +861,7 @@ pub fn radio(seed: &Entry, limit: usize) -> Result<Vec<Entry>> {
 
 /// Resolve a video page URL into direct media stream URLs that ffmpeg can read.
 pub fn resolve(url: &str, max_height: usize) -> Result<StreamInfo> {
-    let signed_in = AUTH.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let signed_in = signed_in();
     match resolve_as(url, max_height, true) {
         // Signed-in requests need yt-dlp to solve YouTube's JavaScript challenge; when its
         // solver breaks on a new YouTube player, they get no video formats at all, while
@@ -870,12 +876,12 @@ pub fn resolve(url: &str, max_height: usize) -> Result<StreamInfo> {
 
 /// No formats at all nearly always means YouTube shipped a player that this yt-dlp can't
 /// solve yet; a newer yt-dlp can.
-fn outdated_hint(e: anyhow::Error) -> anyhow::Error {
+pub(crate) fn outdated_hint(e: anyhow::Error) -> anyhow::Error {
     anyhow!("{e} (yt-dlp is probably outdated: try `brew upgrade yt-dlp` or `yt-dlp -U`)")
 }
 
 /// yt-dlp found nothing playable (only storyboard images).
-fn is_no_formats(err: &str) -> bool {
+pub(crate) fn is_no_formats(err: &str) -> bool {
     err.contains("Requested format is not available") || err.contains("Only images are available")
 }
 
@@ -931,6 +937,7 @@ fn resolve_as(url: &str, max_height: usize, signed_in: bool) -> Result<StreamInf
         _ => 16.0 / 9.0,
     };
     Ok(StreamInfo {
+        page: url.to_string(),
         title: info
             .title
             .map_or_else(|| "(untitled)".into(), |t| clean(&t)),
@@ -960,7 +967,7 @@ impl Stream {
     }
 }
 
-fn last_line(stderr: &[u8]) -> String {
+pub(crate) fn last_line(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let mut lines = text.lines().rev().filter(|l| !l.trim().is_empty());
     let line = lines
