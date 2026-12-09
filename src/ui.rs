@@ -751,6 +751,13 @@ fn votes_line(v: Votes, width: usize) -> Line<'static> {
     ])
 }
 
+/// The mark in front of the title: playing or paused. Not "⏸", which many terminals
+/// draw as a colour emoji, nor "▮", which most monospace fonts lack: one from a fallback
+/// font stands taller than the line.
+fn play_icon(paused: bool) -> &'static str {
+    if paused { "∥" } else { "▶" }
+}
+
 /// How many cells of the HUD the title gets.
 const TITLE_CELLS: usize = 48;
 /// How long a title that is too long stands still before it starts to move, in seconds.
@@ -1204,7 +1211,7 @@ fn draw_now_playing(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = Vec::new();
     match &app.player {
         Some(p) => {
-            let icon = if p.paused() { "⏸" } else { "▶" };
+            let icon = play_icon(p.paused());
             let title: String = p.title.chars().take(50).collect();
             spans.push(Span::styled(
                 format!(" {icon} {title} "),
@@ -1857,7 +1864,7 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Line 1: title, progress, time, volume.
     let pos = p.position();
-    let icon = if p.paused() { "⏸" } else { "▶" };
+    let icon = play_icon(p.paused());
     let title = marquee(&p.title, TITLE_CELLS, title_shown_for(&p.title));
     // What a download just said takes the title's place for a moment.
     let left = match app.notice() {
