@@ -751,6 +751,73 @@ fn votes_line(v: Votes, width: usize) -> Line<'static> {
     ])
 }
 
+/// How many cells of the HUD the title gets.
+const TITLE_CELLS: usize = 48;
+/// How long a title that is too long stands still before it starts to move, in seconds.
+const MARQUEE_HOLD: f64 = 2.0;
+/// How fast it moves, in cells per second.
+const MARQUEE_SPEED: f64 = 5.0;
+/// What separates the end of the title from its start as it comes around again.
+const MARQUEE_GAP: &str = "   ·   ";
+
+/// How long the HUD has shown this title, in seconds: the clock starts over with each
+/// new title, so every video starts at the head of its name.
+fn title_shown_for(title: &str) -> f64 {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static SHOWN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    match &*shown {
+        Some((t, since)) if t == title => since.elapsed().as_secs_f64(),
+        _ => {
+            *shown = Some((title.to_string(), Instant::now()));
+            0.0
+        }
+    }
+}
+
+/// `s` as it fits in `width` cells. One that is too long moves through them, round and
+/// round, so all of it gets read: it stands still at its start for a moment each lap.
+/// `elapsed` is how long it has been shown, in seconds.
+fn marquee(s: &str, width: usize, elapsed: f64) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let cell = |c: char| c.width().unwrap_or(0);
+    let lap: Vec<char> = s.chars().chain(MARQUEE_GAP.chars()).collect();
+    let lap_w: usize = lap.iter().map(|&c| cell(c)).sum();
+    if Span::raw(s).width() <= width {
+        return s.to_string();
+    }
+    let period = MARQUEE_HOLD + lap_w as f64 / MARQUEE_SPEED;
+    let moving = (elapsed.max(0.0) % period - MARQUEE_HOLD).max(0.0);
+    let skip = ((moving * MARQUEE_SPEED) as usize).min(lap_w - 1);
+
+    let mut out = String::new();
+    let (mut at, mut used) = (0, 0);
+    for &c in lap.iter().cycle() {
+        let w = cell(c);
+        if at < skip {
+            at += w;
+            // A wide character cut in half at the left edge leaves a blank cell.
+            if at > skip {
+                out.push(' ');
+                used += at - skip;
+            }
+            continue;
+        }
+        if used + w > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+        if used == width {
+            break;
+        }
+    }
+    // Always the same width, or the progress bar next to it would jitter.
+    out.extend(std::iter::repeat_n(' ', width - used));
+    out
+}
+
 /// `s` cut to `width` cells, with an ellipsis when it was longer.
 fn truncate(s: &str, width: usize) -> String {
     use unicode_width::UnicodeWidthChar;
@@ -1791,7 +1858,7 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     // Line 1: title, progress, time, volume.
     let pos = p.position();
     let icon = if p.paused() { "⏸" } else { "▶" };
-    let title: String = p.title.chars().take(48).collect();
+    let title = marquee(&p.title, TITLE_CELLS, title_shown_for(&p.title));
     // What a download just said takes the title's place for a moment.
     let left = match app.notice() {
         Some((msg, error)) => {
@@ -2092,7 +2159,10 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ("R", "radio from a random video in this list"),
             ("S", "shuffle-play this list"),
             ("a", "add the selected video to the queue"),
-            ("y", "copy the link to the selected video, playlist or channel"),
+            (
+                "y",
+                "copy the link to the selected video, playlist or channel",
+            ),
             ("x", "remove from the queue / forget from history"),
             ("u", "reload this list"),
             ("p", "preview pane on / off (mouse wheel scrolls its text)"),
@@ -2297,6 +2367,37 @@ impl Widget for HalfBlocks<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marquee_leaves_a_title_that_fits_alone() {
+        assert_eq!(marquee("short", 10, 99.0), "short");
+    }
+
+    #[test]
+    fn marquee_moves_a_long_title_around() {
+        let title = "abcdefghijklmnop";
+        // It stands still first.
+        assert_eq!(marquee(title, 8, 0.0), "abcdefgh");
+        assert_eq!(marquee(title, 8, MARQUEE_HOLD), "abcdefgh");
+        // Then it moves, a cell at a time.
+        let at = |cells: f64| marquee(title, 8, MARQUEE_HOLD + (cells + 0.5) / MARQUEE_SPEED);
+        assert_eq!(at(3.0), "defghijk");
+        // The end runs into the start again.
+        assert_eq!(at(12.0), "mnop   ·");
+        assert_eq!(at(20.0), "   abcde");
+        // And a lap later it is back where it began.
+        let lap = (title.len() + 7) as f64;
+        assert_eq!(at(lap), "abcdefgh");
+    }
+
+    #[test]
+    fn marquee_keeps_its_width_with_wide_characters() {
+        let title = "日本語のとても長いタイトル";
+        for step in 0..200 {
+            let shown = marquee(title, 9, step as f64 * 0.1);
+            assert_eq!(Span::raw(shown.as_str()).width(), 9, "{shown:?}");
+        }
+    }
 
     #[test]
     fn upload_ages() {
