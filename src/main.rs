@@ -1,6 +1,7 @@
 mod account;
 mod analysis;
 mod audio;
+mod clipboard;
 mod download;
 mod effects;
 mod gpu;
@@ -1890,6 +1891,10 @@ impl App {
             KeyCode::Char('c') => self.open_channel(),
             KeyCode::Char('S') => self.shuffle_play(),
             KeyCode::Char('a') => self.enqueue(),
+            KeyCode::Char('y') => match self.selected_entry() {
+                Some(e) => self.copy_link(e.url()),
+                None => self.status = Some(("nothing selected to copy".into(), false)),
+            },
             KeyCode::Char('x') | KeyCode::Delete if self.tab == Tab::Queue => {
                 if let Some(i) = self.queue_state.selected()
                     && !self.queue.remove(i, self.active)
@@ -2139,6 +2144,14 @@ impl App {
         self.announce(format!("saving the {noun} to {dir}"), false);
     }
 
+    /// Copy a link (to a video, playlist or channel) to the clipboard.
+    fn copy_link(&mut self, url: String) {
+        match clipboard::copy(&url) {
+            Ok(_) => self.announce(format!("copied {url}"), false),
+            Err(e) => self.announce(format!("couldn't copy the link: {e}"), true),
+        }
+    }
+
     fn on_downloaded(&mut self, token: u64, result: Result<std::path::PathBuf>) {
         self.downloads.retain(|d| d.token != token);
         match result {
@@ -2163,7 +2176,7 @@ impl App {
             .map(|d| d.job.percent())
     }
 
-    /// Tell the user about a download: in the footer, and for a while in the HUD.
+    /// Tell the user about a download or a copied link: in the footer, and for a while in the HUD.
     fn announce(&mut self, msg: String, error: bool) {
         self.status = Some((msg.clone(), error));
         self.notice = Some((msg, error, Instant::now()));
@@ -2531,6 +2544,12 @@ impl App {
             KeyCode::Char('l') => return self.toggle_loop(),
             KeyCode::Char('d') => return self.download(download::What::Video),
             KeyCode::Char('D') => return self.download(download::What::Audio),
+            KeyCode::Char('y') => {
+                if let Some(page) = self.player.as_ref().map(|p| p.page.clone()) {
+                    self.copy_link(page);
+                }
+                return;
+            }
             KeyCode::Char('-') => return self.step_brightness(false),
             KeyCode::Char('=' | '+') => return self.step_brightness(true),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {

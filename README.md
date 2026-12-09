@@ -61,6 +61,7 @@ Browser:
 | `R` | Start radio from a random video in this list |
 | `S` | Shuffle-play this list |
 | `a` | Add the selected video to the queue |
+| `y` | Copy the link to the selected video, playlist or channel (through `wl-copy`, `xclip`, `xsel` or `pbcopy` when there is one, else through the terminal) |
 | `x` | Remove the selected item (queue and history tabs) |
 | `u` | Reload this list |
 | `p` | Show or hide the preview pane (thumbnail and details of the selected card; needs a grid at least 90 columns wide) |
@@ -110,6 +111,7 @@ Player:
 | `l` | Loop the video: it plays again from the top with no gap, until you turn it off (also the `⟳ LOOP` button in the HUD) |
 | `d` | Save the video to `~/Downloads` as mp4, at its sharpest resolution (also the `↓ VID` button in the HUD) |
 | `D` | Save just the audio to `~/Downloads` as mp3 (also the `↓ AUD` button in the HUD) |
+| `y` | Copy the link to the video |
 | `r` / `R` | Resolution up / down (graphics renderer) |
 | `g` | Switch between pixel graphics and text blocks |
 | `f` | Blurred background around narrow videos on / off |
@@ -340,6 +342,7 @@ Video frames are scheduled against the audio clock (samples actually played, min
 - `src/youtube.rs`: `yt-dlp` search and stream URL resolution
 - `src/account.rs`: sign-in (cookie import, saved account)
 - `src/queue.rs`: play queue and radio
+- `src/clipboard.rs`: copying a link to the clipboard (desktop tool, or the terminal's OSC 52)
 - `src/media.rs`: OS media keys, headphone buttons, Now Playing, output device watch
 - `src/resume.rs`: where each video was left off
 - `src/player.rs`: ffmpeg video and audio decoders, A/V sync, seek, resize

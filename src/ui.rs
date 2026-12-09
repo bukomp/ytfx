@@ -2053,6 +2053,7 @@ fn draw_help(f: &mut Frame, playing: bool) {
                 "save the video to ~/Downloads (HUD button too)",
             ),
             ("D / ↓ AUD", "save just the audio to ~/Downloads as mp3"),
+            ("y", "copy the link to the video"),
             ("- / + or − +", "picture darker / brighter, 20% to 200%"),
             (
                 "  in the menu",
@@ -2091,6 +2092,7 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ("R", "radio from a random video in this list"),
             ("S", "shuffle-play this list"),
             ("a", "add the selected video to the queue"),
+            ("y", "copy the link to the selected video, playlist or channel"),
             ("x", "remove from the queue / forget from history"),
             ("u", "reload this list"),
             ("p", "preview pane on / off (mouse wheel scrolls its text)"),
