@@ -23,6 +23,10 @@ const MAX_REPLY: u64 = 4 << 20;
 /// How long cookies read from a browser are kept in memory, so that each action doesn't
 /// make yt-dlp open the browser's cookie store (and the keyring) again.
 const BROWSER_COOKIES_FOR: Duration = Duration::from_secs(300);
+/// YouTube's front page, which says who the cookies sign in as (about a megabyte).
+const MAX_PAGE: u64 = 16 << 20;
+/// How long that answer is kept.
+const IDENTITY_FOR: Duration = Duration::from_secs(1800);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rating {
@@ -285,36 +289,100 @@ fn quoted(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// POST `body` (plus the client context) to an API endpoint as the signed-in account,
-/// and return the reply.
-fn post(endpoint: &str, mut body: Value) -> Result<Value> {
-    let session = session()?;
-    body["context"] = json!({
-        "client": { "clientName": "WEB", "clientVersion": CLIENT_VERSION, "hl": "en" }
-    });
-    let config = format!(
-        "header = \"Cookie: {}\"\nheader = \"Authorization: {}\"\n",
-        quoted(&session.cookie),
-        quoted(&session.authorization),
-    );
+/// Which of the browser's Google accounts the cookies act as, and which of its channels.
+/// A browser signed in to several accounts numbers them, and one account can own several
+/// channels; without these, requests go to the first account's own channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    /// The account's number among those signed in (`X-Goog-AuthUser`).
+    index: String,
+    /// The channel in use, when it is not the account's own.
+    channel: Option<String>,
+}
+
+impl Default for Identity {
+    fn default() -> Self {
+        Identity {
+            index: "0".into(),
+            channel: None,
+        }
+    }
+}
+
+/// (the Cookie header it was read with, read at, the identity)
+static IDENTITY: Mutex<Option<(String, Instant, Identity)>> = Mutex::new(None);
+
+/// The identity YouTube's own page reports for these cookies (kept for a while: the
+/// page is large). The first account's own channel when the page doesn't say.
+fn identity(session: &Session) -> Identity {
+    let mut cache = IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cookie, at, found)) = cache.as_ref()
+        && *cookie == session.cookie
+        && at.elapsed() < IDENTITY_FOR
+    {
+        return found.clone();
+    }
+    let config = format!("header = \"Cookie: {}\"\n", quoted(&session.cookie));
+    let page = curl(&config, &["--compressed"], &format!("{ORIGIN}/"), MAX_PAGE);
+    match page
+        .ok()
+        .filter(|p| p.1 == "200")
+        .and_then(|p| parse_identity(&p.0))
+    {
+        Some(found) => {
+            *cache = Some((session.cookie.clone(), Instant::now(), found.clone()));
+            found
+        }
+        None => Identity::default(),
+    }
+}
+
+/// The identity in the settings (`ytcfg`) of a YouTube page; None when it has none.
+fn parse_identity(page: &str) -> Option<Identity> {
+    let is_id = |v: &&str| {
+        (1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if cfg_value(page, "LOGGED_IN") != Some("true") {
+        return None;
+    }
+    let index = cfg_value(page, "SESSION_INDEX")
+        .filter(|v| (1..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("0");
+    // DATASYNC_ID is "channel||account" for another channel, "account||" otherwise.
+    let channel = cfg_value(page, "DELEGATED_SESSION_ID")
+        .filter(is_id)
+        .or_else(|| {
+            cfg_value(page, "DATASYNC_ID")
+                .and_then(|v| v.split_once("||"))
+                .filter(|(_, account)| !account.is_empty())
+                .map(|(channel, _)| channel)
+                .filter(is_id)
+        });
+    Some(Identity {
+        index: index.into(),
+        channel: channel.map(str::to_string),
+    })
+}
+
+/// The value of `"KEY":"value"` (or an unquoted number) in a page's settings.
+fn cfg_value<'a>(page: &'a str, key: &str) -> Option<&'a str> {
+    let mark = format!("\"{key}\":");
+    let rest = page[page.find(&mark)? + mark.len()..].trim_start();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    Some(&rest[..rest.find(['"', ',', '}'])?])
+}
+
+/// Run curl on `url` with `config` (the headers that must stay off the command line) on
+/// its standard input. Returns the reply and the HTTP status ("000": no answer).
+fn curl(config: &str, args: &[&str], url: &str, max: u64) -> Result<(String, String)> {
     // -q first: ignore ~/.curlrc, so no proxy or cookie jar from it applies here.
     let mut child = Command::new("curl")
         .args(["-q", "--config", "-", "--silent", "--proto", "=https"])
-        .args(["--max-time", "20", "--max-filesize", &MAX_REPLY.to_string()])
+        .args(["--max-time", "20", "--max-filesize", &max.to_string()])
         .args(["--user-agent", USER_AGENT])
-        .args(["--header", "Content-Type: application/json"])
-        .args(["--header", &format!("Origin: {ORIGIN}")])
-        .args(["--header", &format!("X-Origin: {ORIGIN}")])
-        .args(["--header", "X-Goog-AuthUser: 0"])
-        .args(["--header", "X-Youtube-Client-Name: 1"])
-        .args([
-            "--header",
-            &format!("X-Youtube-Client-Version: {CLIENT_VERSION}"),
-        ])
-        .args(["--data-binary", &body.to_string()])
+        .args(args)
         // The HTTP status goes on a line of its own after the reply.
-        .args(["--write-out", "\n%{http_code}", "--"])
-        .arg(format!("{API}{endpoint}?prettyPrint=false"))
+        .args(["--write-out", "\n%{http_code}", "--", url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -330,18 +398,62 @@ fn post(endpoint: &str, mut body: Value) -> Result<Value> {
         .stdout
         .take()
         .context("no curl output")
-        .and_then(|stdout| Ok(stdout.take(MAX_REPLY + 16).read_to_end(&mut out)?));
+        .and_then(|stdout| Ok(stdout.take(max + 16).read_to_end(&mut out)?));
     if sent.is_err() || read.is_err() {
         let _ = child.kill();
     }
     let _ = child.wait();
     sent?;
     read?;
-
     let out = String::from_utf8_lossy(&out);
     let (reply, status) = out.rsplit_once('\n').unwrap_or(("", &*out));
-    let reply: Value = serde_json::from_str(reply).unwrap_or(Value::Null);
-    match status.trim() {
+    Ok((reply.to_string(), status.trim().to_string()))
+}
+
+/// POST `body` (plus the client context) to an API endpoint as the signed-in account,
+/// and return the reply.
+fn post(endpoint: &str, mut body: Value) -> Result<Value> {
+    let session = session()?;
+    let who = identity(&session);
+    body["context"] = json!({
+        "client": { "clientName": "WEB", "clientVersion": CLIENT_VERSION, "hl": "en" }
+    });
+    let mut config = format!(
+        "header = \"Cookie: {}\"\nheader = \"Authorization: {}\"\n",
+        quoted(&session.cookie),
+        quoted(&session.authorization),
+    );
+    if let Some(channel) = &who.channel {
+        body["context"]["user"] = json!({ "onBehalfOfUser": channel });
+        config.push_str(&format!(
+            "header = \"X-Goog-PageId: {}\"\n",
+            quoted(channel)
+        ));
+    }
+    let (origin, x_origin) = (format!("Origin: {ORIGIN}"), format!("X-Origin: {ORIGIN}"));
+    let auth_user = format!("X-Goog-AuthUser: {}", who.index);
+    let version = format!("X-Youtube-Client-Version: {CLIENT_VERSION}");
+    let body = body.to_string();
+    let args = [
+        "--header",
+        "Content-Type: application/json",
+        "--header",
+        &origin,
+        "--header",
+        &x_origin,
+        "--header",
+        &auth_user,
+        "--header",
+        "X-Youtube-Client-Name: 1",
+        "--header",
+        &version,
+        "--data-binary",
+        &body,
+    ];
+    let url = format!("{API}{endpoint}?prettyPrint=false");
+    let (reply, status) = curl(&config, &args, &url, MAX_REPLY)?;
+    let reply: Value = serde_json::from_str(&reply).unwrap_or(Value::Null);
+    match status.as_str() {
         "200" if reply.is_object() => Ok(reply),
         "200" => Err(anyhow!("unexpected reply from YouTube")),
         "000" => Err(anyhow!("couldn't reach YouTube")),
@@ -453,6 +565,33 @@ mod tests {
         let line = header(&cookies);
         assert_eq!(line, "SAPISID=abc/def; LOGIN_INFO=xyz");
         assert_eq!(parse_header(&line), cookies);
+    }
+
+    #[test]
+    fn reads_the_account_and_channel_of_a_page() {
+        let own =
+            r#"ytcfg.set({"LOGGED_IN":true,"SESSION_INDEX":"2","DATASYNC_ID":"1234||","X":1});"#;
+        let who = parse_identity(own).unwrap();
+        assert_eq!((who.index.as_str(), who.channel), ("2", None));
+
+        let other = r#"{"LOGGED_IN":true,"DATASYNC_ID":"777||1234","SESSION_INDEX":0,"DELEGATED_SESSION_ID":"777"}"#;
+        let who = parse_identity(other).unwrap();
+        assert_eq!(
+            (who.index.as_str(), who.channel.as_deref()),
+            ("0", Some("777"))
+        );
+
+        // No account number: the first one.
+        let by_sync = r#"{"DATASYNC_ID":"888||1234","LOGGED_IN":true}"#;
+        let who = parse_identity(by_sync).unwrap();
+        assert_eq!(
+            (who.index.as_str(), who.channel.as_deref()),
+            ("0", Some("888"))
+        );
+
+        // Signed out, as YouTube serves it.
+        let out = r#"{"DATASYNC_ID":"Vf9b0073d||","LOGGED_IN":false,"A":1}"#;
+        assert_eq!(parse_identity(out), None);
     }
 
     #[test]
