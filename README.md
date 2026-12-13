@@ -6,7 +6,7 @@ A terminal YouTube browser. It searches with `yt-dlp` (no API key), plays the vi
 
 - Rust toolchain
 - `yt-dlp` and `ffmpeg` on `PATH` (`brew install yt-dlp ffmpeg`)
-- `curl` on `PATH` for the like/dislike counts on the grid cards (optional; macOS and most Linux systems have it)
+- `curl` on `PATH` for the like/dislike counts on the grid cards, and for liking videos and saving them to playlists (optional; macOS and most Linux systems have it)
 - A truecolor terminal (kitty, WezTerm, iTerm2, Ghostty, ...)
 - Optional: a GPU with Vulkan (Linux) or Metal (macOS) drivers. Without one, the effects run on the CPU.
 
@@ -61,6 +61,7 @@ Browser:
 | `R` | Start radio from a random video in this list |
 | `S` | Shuffle-play this list |
 | `a` | Add the selected video to the queue |
+| `o` | Video menu: like, dislike, or save the selected video to playlists (needs sign-in; see "Like, dislike and playlists") |
 | `y` | Copy the link to the selected video, playlist or channel (through `wl-copy`, `xclip`, `xsel` or `pbcopy` when there is one, else through the terminal) |
 | `x` | Remove the selected item (queue and history tabs) |
 | `u` | Reload this list |
@@ -112,6 +113,7 @@ Player:
 | `d` | Save the video to `~/Downloads` as mp4, at its sharpest resolution (also the `↓ VID` button in the HUD) |
 | `D` | Save just the audio to `~/Downloads` as mp3 (also the `↓ AUD` button in the HUD) |
 | `y` | Copy the link to the video |
+| `o` | Video menu: like, dislike, or save the playing video to playlists (needs sign-in) |
 | `r` / `R` | Resolution up / down (graphics renderer) |
 | `g` | Switch between pixel graphics and text blocks |
 | `f` | Blurred background around narrow videos on / off |
@@ -260,6 +262,25 @@ YouTube listings have no upload date, so ytfx looks up each video on screen with
 
 YouTube does not publish dislikes, so ytfx gets the counts from the [Return YouTube Dislike](https://returnyoutubedislike.com) API (`returnyoutubedislikeapi.com`), with `curl`. Likes are YouTube's own numbers. Dislikes are that API's estimate. ytfx sends only the video id of each card on screen. It sends no cookies and no account data. Without `curl`, or when the API does not answer, cards show no vote line.
 
+## Like, dislike and playlists
+
+`o` opens the video menu for the selected video in the browser, or for the playing video in the player. It needs sign-in (`L`).
+
+| Key | Action |
+| --- | --- |
+| `l` | Like the video |
+| `d` | Dislike the video |
+| `r` | Remove your like or dislike |
+| `p` | Save to playlists: lists your playlists, Watch later first |
+| `up` `down` / `j` `k`, `enter` | Move, choose |
+| `esc` | Close the menu (from the playlists: back to the actions) |
+
+In the playlist list, a `✓` marks the playlists that already hold the video. `enter` or `space` adds the video to the selected playlist, or removes it when it is there. `u` loads the list again.
+
+The menu does not show whether you already liked the video. A like adds the video to "Liked videos" in the library; press `u` there to reload the list.
+
+yt-dlp cannot do these, so ytfx sends them to YouTube's own web API (`www.youtube.com/youtubei/v1`) with `curl`, signed in with your youtube.com cookies. With imported cookies, ytfx reads them from `~/.config/ytfx/cookies.txt`. With a browser sign-in, yt-dlp exports the browser's cookies to a private temporary file, ytfx keeps only the youtube.com ones in memory for 5 minutes, and the file is deleted at once. The cookies go to `curl` through its standard input, not on its command line.
+
 ## Search kinds, queue and radio
 
 Search finds videos, playlists or channels. Cycle the kind with `ctrl-t` in the search box, or `t` in the results. Enter on a playlist or channel opens it as a list. `esc` or `backspace` goes back (`h` or `left` too, from the leftmost column).
@@ -354,7 +375,8 @@ Video frames are scheduled against the audio clock (samples actually played, min
 - `src/kitty.rs`: kitty graphics protocol output (shared memory or inline base64)
 - `src/sixel.rs`: sixel output (terminal probe, resampling, dithering, encoder)
 - `src/votes.rs`: like/dislike counts from the Return YouTube Dislike API
-- `src/ui.rs`: ratatui rendering (browser grid, HUD, effects menu, help, account dialog) and the half-block video widget
+- `src/innertube.rs`: like, dislike and playlist changes through YouTube's web API
+- `src/ui.rs`: ratatui rendering (browser grid, HUD, effects menu, video menu, help, account dialog) and the half-block video widget
 
 ## Troubleshooting
 

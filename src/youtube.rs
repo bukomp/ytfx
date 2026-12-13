@@ -32,6 +32,51 @@ pub fn signed_in() -> bool {
     AUTH.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+pub(crate) fn auth() -> Option<Auth> {
+    AUTH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Every cookie yt-dlp reads from `browser`, as Netscape cookies.txt text (all sites: the
+/// caller keeps what it needs). yt-dlp saves its cookie jar into a private temporary
+/// file, which is deleted before this returns.
+pub(crate) fn browser_cookies(browser: &str) -> Result<String> {
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let n = COPIES.fetch_add(1, Relaxed);
+    let path = std::env::temp_dir().join(format!("ytfx-cookies-{}-{n}.txt", std::process::id()));
+    // Made here with mode 0600; yt-dlp writes into it and keeps the mode.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(b"# Netscape HTTP Cookie File\n"))
+        .context("can't create a temporary cookie file")?;
+    let jar = Gone(path);
+    // With no URL yt-dlp stops with a usage error, after it has saved the cookie jar.
+    let out = Command::new("yt-dlp")
+        .stdin(Stdio::null())
+        .arg("--cookies-from-browser")
+        .arg(browser_spec(browser))
+        .arg("--cookies")
+        .arg(&jar.0)
+        .output()
+        .context("could not run yt-dlp")?;
+    let text = String::from_utf8_lossy(&fs::read(&jar.0)?).into_owned();
+    if !text.lines().any(|l| cookie_key(l).is_some()) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match cookie_read_error(&stderr) {
+            Some(msg) => bail!("{msg}"),
+            None => bail!("yt-dlp read no cookies from {browser}"),
+        }
+    }
+    Ok(text)
+}
+
 /// yt-dlp saves its cookie jar back to the `--cookies` file when it exits (truncate and
 /// rewrite, no locking), so it never gets the saved file: each run reads a private copy
 /// that is deleted afterwards. Cookies YouTube refreshed during the run are merged back

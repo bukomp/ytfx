@@ -7,6 +7,7 @@ mod effects;
 mod gpu;
 mod graphics;
 mod history;
+mod innertube;
 mod kitty;
 mod media;
 mod player;
@@ -363,6 +364,35 @@ pub enum AccountUi {
     Browser(usize),
 }
 
+/// What the video menu's first page offers: its key and what it does.
+pub const VIDEO_ACTIONS: [(char, &str); 4] = [
+    ('l', "like"),
+    ('d', "dislike"),
+    ('r', "remove my like or dislike"),
+    ('p', "save to playlists…"),
+];
+
+/// The menu of things to do with one video on YouTube: rate it, put it in playlists.
+pub struct VideoMenu {
+    pub id: String,
+    pub title: String,
+    pub page: MenuPage,
+    /// What the last action said (message, is_error).
+    pub msg: Option<(String, bool)>,
+}
+
+pub enum MenuPage {
+    /// The selected row of `VIDEO_ACTIONS`.
+    Actions(usize),
+    Playlists {
+        /// None until YouTube has answered.
+        list: Option<Vec<innertube::Playlist>>,
+        sel: usize,
+        /// The request that is running, and the row it changes (None: the list itself).
+        pending: Option<(u64, Option<usize>)>,
+    },
+}
+
 /// Results of background yt-dlp work, tagged with the token of the request.
 enum Msg {
     Listed(u64, Result<Vec<Entry>>),
@@ -376,6 +406,12 @@ enum Msg {
     Details(String, Result<youtube::Details>),
     /// A download finished: the saved file.
     Downloaded(u64, Result<std::path::PathBuf>),
+    /// A like or dislike went through: what to tell the user.
+    Rated(Result<String>),
+    /// The account's playlists, for the video menu.
+    Playlists(u64, Result<Vec<innertube::Playlist>>),
+    /// A video went into a playlist or out of it: what to tell the user.
+    PlaylistEdited(u64, Result<String>),
 }
 
 /// A download that is running.
@@ -422,6 +458,8 @@ pub struct App {
     pub busy: Option<String>,
     pub account_ui: Option<AccountUi>,
     pub account_msg: Option<(String, bool)>,
+    /// The open video menu (like, dislike, playlists).
+    pub video_menu: Option<VideoMenu>,
     /// How we're signed in, if at all.
     pub signed_in: Option<String>,
     tx: Sender<Msg>,
@@ -595,6 +633,7 @@ impl App {
             busy: None,
             account_ui: None,
             account_msg: None,
+            video_menu: None,
             signed_in,
             tx,
             rx,
@@ -732,6 +771,12 @@ impl App {
                 Msg::Votes(id, result) => self.votes.done(id, result),
                 Msg::Details(id, result) => self.details.done(id, result),
                 Msg::Downloaded(token, result) => self.on_downloaded(token, result),
+                Msg::Rated(result) => match result {
+                    Ok(msg) => self.announce(msg, false),
+                    Err(e) => self.announce(format!("{e:#}"), true),
+                },
+                Msg::Playlists(token, result) => self.on_playlists(token, result),
+                Msg::PlaylistEdited(token, result) => self.on_playlist_edited(token, result),
             }
         }
     }
@@ -1803,6 +1848,8 @@ impl App {
         }
         if self.account_ui.is_some() {
             self.account_key(k);
+        } else if self.video_menu.is_some() {
+            self.video_menu_key(k);
         } else if self.show_video {
             self.player_key(k);
         } else {
@@ -1891,6 +1938,7 @@ impl App {
             KeyCode::Char('c') => self.open_channel(),
             KeyCode::Char('S') => self.shuffle_play(),
             KeyCode::Char('a') => self.enqueue(),
+            KeyCode::Char('o') => self.open_video_menu(),
             KeyCode::Char('y') => match self.selected_entry() {
                 Some(e) => self.copy_link(e.url()),
                 None => self.status = Some(("nothing selected to copy".into(), false)),
@@ -2078,6 +2126,194 @@ impl App {
                 self.status = Some(("open it (enter) to play or queue its videos".into(), false))
             }
             _ => {}
+        }
+    }
+
+    // ---- video menu: like, dislike, playlists ----
+
+    /// Open the menu for the playing video (in the player) or the selected one.
+    fn open_video_menu(&mut self) {
+        let video = if self.show_video {
+            let title = self.player.as_ref().map(|p| p.title.clone());
+            self.player_video.clone().zip(title)
+        } else {
+            self.selected_entry()
+                .filter(|e| e.kind == Kind::Video)
+                .map(|e| (e.target, e.title))
+        };
+        let Some((id, title)) = video.filter(|v| youtube::is_video_id(&v.0)) else {
+            let msg = "liking and saving to playlists need a YouTube video";
+            return self.status = Some((msg.into(), false));
+        };
+        if self.signed_in.is_none() {
+            let msg = "sign in (L in the browser) to like videos and save them to playlists";
+            return self.status = Some((msg.into(), false));
+        }
+        self.video_menu = Some(VideoMenu {
+            id,
+            title,
+            page: MenuPage::Actions(0),
+            msg: None,
+        });
+    }
+
+    fn video_menu_key(&mut self, k: KeyEvent) {
+        let Some(menu) = self.video_menu.as_mut() else {
+            return;
+        };
+        let up = matches!(k.code, KeyCode::Up | KeyCode::Char('k'));
+        let down = matches!(k.code, KeyCode::Down | KeyCode::Char('j'));
+        match &mut menu.page {
+            MenuPage::Actions(sel) => {
+                let last = VIDEO_ACTIONS.len() - 1;
+                let picked = match k.code {
+                    KeyCode::Esc | KeyCode::Char('q' | 'o') => return self.video_menu = None,
+                    _ if up => return *sel = sel.saturating_sub(1),
+                    _ if down => return *sel = (*sel + 1).min(last),
+                    KeyCode::Home => return *sel = 0,
+                    KeyCode::End => return *sel = last,
+                    KeyCode::Enter | KeyCode::Char(' ') => VIDEO_ACTIONS[*sel].0,
+                    KeyCode::Char(c) if VIDEO_ACTIONS.iter().any(|a| a.0 == c) => c,
+                    _ => return,
+                };
+                match picked {
+                    'l' => self.rate(innertube::Rating::Like),
+                    'd' => self.rate(innertube::Rating::Dislike),
+                    'r' => self.rate(innertube::Rating::None),
+                    _ => self.load_playlists(),
+                }
+            }
+            MenuPage::Playlists { list, sel, .. } => {
+                let last = list.as_ref().map_or(0, |l| l.len().saturating_sub(1));
+                match k.code {
+                    KeyCode::Char('q' | 'o') => self.video_menu = None,
+                    KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                        menu.page = MenuPage::Actions(VIDEO_ACTIONS.len() - 1);
+                        menu.msg = None;
+                    }
+                    _ if up => *sel = sel.saturating_sub(1),
+                    _ if down => *sel = (*sel + 1).min(last),
+                    KeyCode::Home | KeyCode::Char('g') => *sel = 0,
+                    KeyCode::End | KeyCode::Char('G') => *sel = last,
+                    KeyCode::Enter | KeyCode::Char(' ') => self.toggle_playlist(),
+                    KeyCode::Char('u') => self.load_playlists(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Like or dislike the menu's video (or take that back), in the background.
+    fn rate(&mut self, rating: innertube::Rating) {
+        let Some(menu) = self.video_menu.take() else {
+            return;
+        };
+        let title: String = menu.title.chars().take(60).collect();
+        self.status = Some(("telling YouTube…".into(), false));
+        self.spawn(
+            move || {
+                innertube::rate(&menu.id, rating)
+                    .map(|()| format!("{} {title}", rating.done()))
+                    .with_context(|| format!("couldn't {} {title}", rating.verb()))
+            },
+            |_, result| Msg::Rated(result),
+        );
+    }
+
+    /// Ask YouTube for the account's playlists and which of them hold the menu's video.
+    fn load_playlists(&mut self) {
+        let Some(id) = self.video_menu.as_ref().map(|m| m.id.clone()) else {
+            return;
+        };
+        let token = self.spawn(move || innertube::playlists(&id), Msg::Playlists);
+        if let Some(menu) = self.video_menu.as_mut() {
+            menu.msg = None;
+            menu.page = MenuPage::Playlists {
+                list: None,
+                sel: 0,
+                pending: Some((token, None)),
+            };
+        }
+    }
+
+    fn on_playlists(&mut self, token: u64, result: Result<Vec<innertube::Playlist>>) {
+        let Some(menu) = self.video_menu.as_mut() else {
+            return;
+        };
+        let MenuPage::Playlists { list, pending, .. } = &mut menu.page else {
+            return;
+        };
+        if *pending != Some((token, None)) {
+            return;
+        }
+        *pending = None;
+        match result {
+            Ok(found) => *list = Some(found),
+            Err(e) => menu.msg = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    /// Put the menu's video in the selected playlist, or take it out of there.
+    fn toggle_playlist(&mut self) {
+        let Some(menu) = self.video_menu.as_ref() else {
+            return;
+        };
+        let MenuPage::Playlists {
+            list: Some(list),
+            sel,
+            pending: None,
+        } = &menu.page
+        else {
+            return;
+        };
+        let (Some(playlist), row) = (list.get(*sel).cloned(), *sel) else {
+            return;
+        };
+        let (video, add) = (menu.id.clone(), !playlist.contains);
+        let token = self.spawn(
+            move || {
+                let name = &playlist.title;
+                innertube::set_in_playlist(&playlist.id, &video, add)
+                    .map(|()| match add {
+                        true => format!("saved to {name}"),
+                        false => format!("removed from {name}"),
+                    })
+                    .with_context(|| match add {
+                        true => format!("couldn't save to {name}"),
+                        false => format!("couldn't remove from {name}"),
+                    })
+            },
+            Msg::PlaylistEdited,
+        );
+        if let Some(VideoMenu {
+            page: MenuPage::Playlists { pending, .. },
+            msg,
+            ..
+        }) = self.video_menu.as_mut()
+        {
+            *pending = Some((token, Some(row)));
+            *msg = None;
+        }
+    }
+
+    fn on_playlist_edited(&mut self, token: u64, result: Result<String>) {
+        let said = match result {
+            Ok(msg) => (msg, false),
+            Err(e) => (format!("{e:#}"), true),
+        };
+        // The menu that asked for it shows the answer; when it's gone, the footer does.
+        if let Some(menu) = self.video_menu.as_mut()
+            && let MenuPage::Playlists { list, pending, .. } = &mut menu.page
+            && let Some((_, Some(row))) = pending.take_if(|p| p.0 == token)
+        {
+            if !said.1
+                && let Some(p) = list.as_mut().and_then(|l| l.get_mut(row))
+            {
+                p.contains = !p.contains;
+            }
+            menu.msg = Some(said);
+        } else {
+            self.announce(said.0, said.1);
         }
     }
 
@@ -2346,7 +2582,7 @@ impl App {
         match &mut self.account_ui {
             Some(AccountUi::Path(path)) => path.insert(text),
             Some(_) => {}
-            None if self.show_video => {}
+            None if self.show_video || self.video_menu.is_some() => {}
             None => {
                 self.tab = Tab::Search;
                 self.focus = Focus::Search;
@@ -2361,6 +2597,9 @@ impl App {
             if matches!(m.kind, MouseEventKind::Down(_)) {
                 self.show_help = false;
             }
+            return;
+        }
+        if self.video_menu.is_some() && self.account_ui.is_none() {
             return;
         }
         if !self.show_video
@@ -2544,6 +2783,7 @@ impl App {
             KeyCode::Char('l') => return self.toggle_loop(),
             KeyCode::Char('d') => return self.download(download::What::Video),
             KeyCode::Char('D') => return self.download(download::What::Audio),
+            KeyCode::Char('o') => return self.open_video_menu(),
             KeyCode::Char('y') => {
                 if let Some(page) = self.player.as_ref().map(|p| p.page.clone()) {
                     self.copy_link(page);
@@ -2660,6 +2900,7 @@ impl App {
             self.show_hud,
             self.open_menu(),
             self.account_ui.is_some(),
+            self.video_menu.is_some(),
             &self.status,
             self.player.as_ref().map(|p| &p.title),
             matches!(self.focus, Focus::Search),

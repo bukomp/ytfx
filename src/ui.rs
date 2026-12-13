@@ -13,7 +13,9 @@ use crate::preview::{self, Slot};
 use crate::textinput::TextInput;
 use crate::votes::Votes;
 use crate::youtube::{Details, Entry, Kind};
-use crate::{AccountUi, App, Focus, FxPage, RES_STEPS, Renderer, Tab};
+use crate::{
+    AccountUi, App, Focus, FxPage, MenuPage, RES_STEPS, Renderer, Tab, VIDEO_ACTIONS, VideoMenu,
+};
 use ratatui::layout::Position;
 
 pub const HUD_HEIGHT: u16 = 2;
@@ -144,7 +146,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     let waiting = (app.show_video && loading).then(|| "buffering".to_string());
     // Overlays hide the preview image, which would cover their background.
-    if waiting.is_some() || app.busy.is_some() || app.account_ui.is_some() || app.show_help {
+    if waiting.is_some()
+        || app.busy.is_some()
+        || app.account_ui.is_some()
+        || app.video_menu.is_some()
+        || app.show_help
+    {
         app.images.clear();
     }
     if let Some(msg) = app.busy.as_ref().or(waiting.as_ref()) {
@@ -162,6 +169,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if app.account_ui.is_some() {
         draw_account(f, app);
+    } else if let Some(menu) = &app.video_menu {
+        draw_video_menu(f, menu, app.ticks);
     }
     if app.show_help {
         draw_help(f, app.show_video);
@@ -306,6 +315,7 @@ fn draw_browser(f: &mut Frame, app: &mut App) {
             ("c", "channel"),
             ("r", "radio"),
             ("a", "queue"),
+            ("o", "like/save"),
             ("S", "shuffle all"),
             ("1-7", "tabs"),
             ("L", "account"),
@@ -1271,7 +1281,11 @@ fn draw_player(f: &mut Frame, app: &mut App) {
     if have_frame && app.renderer == Renderer::Graphics {
         // Leave the cells empty; main draws the image here after ratatui is done.
         // Overlays hide it, since the image would cover their background.
-        if !app.show_help && app.busy.is_none() && app.account_ui.is_none() {
+        if !app.show_help
+            && app.busy.is_none()
+            && app.account_ui.is_none()
+            && app.video_menu.is_none()
+        {
             app.image_rect = Some(fit_cells(video, fw as f64 / fh as f64, app.cell_aspect));
         }
     } else if have_frame {
@@ -2128,6 +2142,7 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ),
             ("D / ↓ AUD", "save just the audio to ~/Downloads as mp3"),
             ("y", "copy the link to the video"),
+            ("o", "like, dislike or save to playlists (needs sign-in)"),
             ("- / + or − +", "picture darker / brighter, 20% to 200%"),
             (
                 "  in the menu",
@@ -2170,6 +2185,7 @@ fn draw_help(f: &mut Frame, playing: bool) {
                 "y",
                 "copy the link to the selected video, playlist or channel",
             ),
+            ("o", "like, dislike or save the selected video to playlists"),
             ("x", "remove from the queue / forget from history"),
             ("u", "reload this list"),
             ("p", "preview pane on / off (mouse wheel scrolls its text)"),
@@ -2294,6 +2310,102 @@ fn draw_account(f: &mut Frame, app: &App) {
     );
 }
 
+/// The video menu: like, dislike, and the account's playlists with a mark on those
+/// that hold the video.
+fn draw_video_menu(f: &mut Frame, menu: &VideoMenu, ticks: u64) {
+    const WIDTH: u16 = 58;
+    let inner = usize::from(WIDTH.min(f.area().width).saturating_sub(2));
+    let selected = Style::new().fg(Color::White).bg(SELECTED_BG).bold();
+    let note = |text: String| Line::styled(text, Style::new().fg(Color::Gray));
+    let spin = SPINNER[(ticks / 2) as usize % SPINNER.len()];
+    let mut lines = vec![
+        Line::styled(
+            truncate(&menu.title, inner),
+            Style::new().fg(Color::White).bold(),
+        ),
+        Line::raw(""),
+    ];
+    match &menu.page {
+        MenuPage::Actions(sel) => {
+            for (i, (key, what)) in VIDEO_ACTIONS.iter().enumerate() {
+                let row = if i == *sel {
+                    selected
+                } else {
+                    Style::new().fg(Color::Gray)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {key}  "), row.fg(ACCENT).bold()),
+                    Span::styled(format!("{what:<w$}", w = inner.saturating_sub(5)), row),
+                ]));
+            }
+            lines.push(Line::raw(""));
+            lines.push(note("enter choose   j/k move   esc close".into()));
+        }
+        MenuPage::Playlists { list, sel, pending } => {
+            // As many rows as fit, scrolled to keep the selection in view.
+            let room = usize::from(f.area().height).saturating_sub(9).max(1);
+            let rows = list.as_deref().unwrap_or_default();
+            let first = (sel + 1).saturating_sub(room);
+            for (i, p) in rows.iter().enumerate().skip(first).take(room) {
+                let row = if i == *sel {
+                    selected
+                } else {
+                    Style::new().fg(Color::Gray)
+                };
+                let mark = match pending {
+                    Some((_, Some(busy))) if *busy == i => spin,
+                    _ if p.contains => "✓",
+                    _ => " ",
+                };
+                let privacy = match p.privacy.as_str() {
+                    "" => String::new(),
+                    privacy => format!(" {privacy} "),
+                };
+                let name = inner.saturating_sub(6 + privacy.len());
+                let title = truncate(&p.title, name);
+                let pad = " ".repeat(name.saturating_sub(Span::raw(title.as_str()).width()));
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  [{mark}] "), row.fg(LIKE)),
+                    Span::styled(format!("{title}{pad}"), row),
+                    Span::styled(privacy, row.fg(DIM)),
+                ]));
+            }
+            if list.is_none() && pending.is_some() {
+                lines.push(note(format!("  {spin} loading your playlists")));
+            }
+            lines.push(Line::raw(""));
+            lines.push(note(match rows.len() > room {
+                true => format!("{}/{}   enter add / remove   esc back", sel + 1, rows.len()),
+                false => "enter add / remove   j/k move   esc back".into(),
+            }));
+        }
+    }
+    if let Some((msg, err)) = &menu.msg {
+        let color = if *err { ACCENT } else { CHANNEL };
+        lines.push(Line::styled(msg.clone(), Style::new().fg(color)));
+    }
+    // A message can wrap inside the popup.
+    let rows: usize = lines
+        .iter()
+        .map(|l| l.width().max(1).div_ceil(inner.max(1)))
+        .sum();
+    let rect = centered(f.area(), WIDTH, rows as u16 + 2);
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(
+                rounded()
+                    .title(match menu.page {
+                        MenuPage::Actions(_) => " video ",
+                        MenuPage::Playlists { .. } => " save to playlists ",
+                    })
+                    .border_style(Style::new().fg(ACCENT)),
+            ),
+        rect,
+    );
+}
+
 /// A focused text field: the part around the cursor that fits in `cols`, with a
 /// block cursor.
 fn input_line(input: &TextInput, cols: usize) -> Line<'_> {
@@ -2374,6 +2486,83 @@ impl Widget for HalfBlocks<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the video menu looks like on an 80x24 screen, as text.
+    fn menu_screen(menu: &VideoMenu) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw_video_menu(f, menu, 0)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..24 {
+            let mut x = 0;
+            while x < 80 {
+                let symbol = buf[(x, y)].symbol();
+                out.push_str(symbol);
+                // A wide character also takes the next cell.
+                x += Span::raw(symbol).width().max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn video_menu_lists_the_actions() {
+        let screen = menu_screen(&VideoMenu {
+            id: "dQw4w9WgXcQ".into(),
+            title: "a video".into(),
+            page: MenuPage::Actions(0),
+            msg: None,
+        });
+        for text in ["a video", "l  like", "d  dislike", "p  save to playlists"] {
+            assert!(screen.contains(text), "{text:?} missing in\n{screen}");
+        }
+    }
+
+    #[test]
+    fn video_menu_marks_the_playlists_that_hold_the_video() {
+        let playlist = |title: &str, contains| crate::innertube::Playlist {
+            id: "PL1".into(),
+            title: title.into(),
+            privacy: "private".into(),
+            contains,
+        };
+        let mut menu = VideoMenu {
+            id: "dQw4w9WgXcQ".into(),
+            title: "a video".into(),
+            page: MenuPage::Playlists {
+                list: Some(vec![
+                    playlist("Watch later", false),
+                    playlist("日本語", true),
+                ]),
+                sel: 1,
+                pending: None,
+            },
+            msg: Some(("saved to 日本語".into(), false)),
+        };
+        let screen = menu_screen(&menu);
+        assert!(screen.contains("[ ] Watch later"), "{screen}");
+        assert!(screen.contains("[✓] 日"), "{screen}");
+        assert!(screen.contains("saved to"), "{screen}");
+        // Every row of the popup ends at the same border column.
+        let ends: Vec<usize> = screen
+            .lines()
+            .filter(|l| l.contains('│'))
+            .map(|l| l.rfind('│').map(|i| Span::raw(&l[..i]).width()).unwrap())
+            .collect();
+        assert!(
+            ends.len() > 4 && ends.iter().all(|&e| e == ends[0]),
+            "{screen}"
+        );
+
+        menu.page = MenuPage::Playlists {
+            list: None,
+            sel: 0,
+            pending: Some((1, None)),
+        };
+        assert!(menu_screen(&menu).contains("loading your playlists"));
+    }
 
     #[test]
     fn marquee_leaves_a_title_that_fits_alone() {
