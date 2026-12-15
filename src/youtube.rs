@@ -526,6 +526,9 @@ pub struct StreamInfo {
     pub duration: Option<f64>,
     /// width / height of the video
     pub aspect: f64,
+    /// The uploader's name (empty when the site names none) and channel page.
+    pub channel: String,
+    pub channel_url: Option<String>,
     pub video: Stream,
     pub audio: Stream,
 }
@@ -646,6 +649,10 @@ impl FlatEntry {
 #[derive(Deserialize)]
 struct Info {
     title: Option<String>,
+    channel: Option<String>,
+    uploader: Option<String>,
+    channel_url: Option<String>,
+    uploader_url: Option<String>,
     duration: Option<f64>,
     width: Option<f64>,
     height: Option<f64>,
@@ -988,6 +995,12 @@ fn resolve_as(url: &str, max_height: usize, signed_in: bool) -> Result<StreamInf
             .map_or_else(|| "(untitled)".into(), |t| clean(&t)),
         duration: info.duration,
         aspect,
+        channel: clean(&info.channel.or(info.uploader).unwrap_or_default()),
+        channel_url: info
+            .channel_url
+            .or(info.uploader_url)
+            .as_deref()
+            .and_then(channel_page),
         video: video.ok_or_else(|| anyhow!("no video stream found"))?,
         audio: audio.ok_or_else(|| anyhow!("no audio stream found"))?,
     })

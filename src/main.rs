@@ -567,7 +567,8 @@ pub struct App {
     pub details: preview::Cache<youtube::Details>,
     /// Set by ui::draw: video ids whose details are on screen, most wanted first.
     pub detail_wants: Vec<String>,
-    /// Set by ui::draw: the preview pane's "channel" button, for mouse clicks.
+    /// Set by ui::draw: the "channel" button of the preview pane or the player's HUD,
+    /// for mouse clicks.
     pub channel_button: Option<Rect>,
     /// Set by ui::draw: the preview pane's text under the thumbnail, for the mouse wheel.
     pub preview_text: Option<Rect>,
@@ -2025,8 +2026,12 @@ impl App {
         }
     }
 
-    /// Open the channel of the selected video's uploader (or the selected channel).
+    /// Open the channel of the playing video's uploader (in the player) or of the selected
+    /// video's (or the selected channel).
     fn open_channel(&mut self) {
+        if self.show_video {
+            return self.open_playing_channel();
+        }
         let Some(e) = self.selected_entry() else {
             return;
         };
@@ -2055,26 +2060,55 @@ impl App {
             self.status = Some((msg.into(), false));
             return;
         };
+        let name = if e.kind == Kind::Channel || e.channel.is_empty() {
+            e.title.clone()
+        } else {
+            e.channel.clone()
+        };
+        self.show_channel(name, url);
+    }
+
+    /// Leave the player for the playing video's channel; the video plays on (`v` goes
+    /// back to it).
+    fn open_playing_channel(&mut self) {
+        let Some(p) = &self.player else {
+            let msg = "still loading the video: try again in a moment";
+            return self.status = Some((msg.into(), false));
+        };
+        let Some(url) = p.channel_url.clone() else {
+            let msg = "couldn't find this video's channel";
+            return self.status = Some((msg.into(), false));
+        };
+        let name = match p.channel.is_empty() {
+            true => "channel".to_string(),
+            false => p.channel.clone(),
+        };
+        self.show_video = false;
+        self.show_channel(name, url);
+    }
+
+    /// List a channel's uploads on top of the current tab's lists.
+    fn show_channel(&mut self, name: String, url: String) {
         let channel = Entry {
             kind: Kind::Channel,
             target: url,
-            title: if e.kind == Kind::Channel || e.channel.is_empty() {
-                e.title.clone()
-            } else {
-                e.channel.clone()
-            },
+            title: name,
             channel: String::new(),
             duration: None,
             views: None,
             meta: Default::default(),
         };
-        if self.tab == Tab::Queue {
-            // The queue has no list stack: open it from search instead.
+        if matches!(self.tab, Tab::Queue | Tab::Settings) {
+            // These have no list stack: open it from search instead.
             self.tab = Tab::Search;
-            self.focus = Focus::Results;
         }
+        self.focus = Focus::Results;
         self.status = None;
-        self.push_view(channel.title.clone(), channel.list_target());
+        let target = channel.list_target();
+        // Asking again from the channel's own list changes nothing.
+        if self.view().target.as_deref() != Some(target.as_str()) {
+            self.push_view(channel.title, target);
+        }
     }
 
     fn videos_here(&self) -> Vec<Entry> {
@@ -2619,8 +2653,8 @@ impl App {
                 _ => {}
             }
         }
-        if !self.show_video
-            && self.account_ui.is_none()
+        // In the preview pane, or in the player's HUD.
+        if self.account_ui.is_none()
             && m.kind == MouseEventKind::Down(MouseButton::Left)
             && self.channel_button.is_some_and(|r| r.contains(pos))
         {
@@ -2784,6 +2818,7 @@ impl App {
             KeyCode::Char('d') => return self.download(download::What::Video),
             KeyCode::Char('D') => return self.download(download::What::Audio),
             KeyCode::Char('o') => return self.open_video_menu(),
+            KeyCode::Char('c') => return self.open_channel(),
             KeyCode::Char('y') => {
                 if let Some(page) = self.player.as_ref().map(|p| p.page.clone()) {
                     self.copy_link(page);

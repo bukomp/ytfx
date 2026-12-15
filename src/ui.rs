@@ -2006,6 +2006,16 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         None => Span::styled(format!(" ↓ {name} "), Style::new().fg(Color::Gray).bold()),
     };
+    // The uploader's channel, when the video's page names one.
+    let chan = Span::styled(
+        " ◉ CH ",
+        if p.channel_url.is_some() {
+            Style::new().fg(CHANNEL).bold()
+        } else {
+            Style::new().fg(DIM).bold()
+        },
+    );
+    let chan_w = chan.width() + 1;
     let save_video = saver(download::What::Video, "VID");
     let save_audio = saver(download::What::Audio, "AUD");
     let (vw, aw) = (save_video.width(), save_audio.width());
@@ -2030,6 +2040,7 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
     let room = (bottom.width as usize).saturating_sub(
         spans.iter().map(Span::width).sum::<usize>()
             + light_w
+            + chan_w
             + save_w
             + looper.width()
             + 1
@@ -2055,7 +2066,7 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
 
     let (hw, xw, fw) = (help.width(), bypass.width(), button.width());
     let (dw, lw, ow) = (dimmer.width(), level.width(), looper.width());
-    let bw = (hw + light_w + save_w + ow + 1 + xw + 1 + fw) as u16;
+    let bw = (hw + light_w + chan_w + save_w + ow + 1 + xw + 1 + fw) as u16;
     if bottom.width > bw {
         let rect = Rect {
             x: bottom.right() - bw,
@@ -2068,6 +2079,8 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
                 dimmer,
                 level,
                 brighter,
+                Span::raw(" "),
+                chan,
                 Span::raw(" "),
                 save_video,
                 Span::raw(" "),
@@ -2091,23 +2104,28 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect) {
             width: 3,
             ..bottom
         });
-        app.save_video_button = Some(Rect {
+        app.channel_button = Some(Rect {
             x: rect.x + (hw + light_w) as u16,
+            width: (chan_w - 1) as u16,
+            ..bottom
+        });
+        app.save_video_button = Some(Rect {
+            x: rect.x + (hw + light_w + chan_w) as u16,
             width: vw as u16,
             ..bottom
         });
         app.save_audio_button = Some(Rect {
-            x: rect.x + (hw + light_w + vw + 1) as u16,
+            x: rect.x + (hw + light_w + chan_w + vw + 1) as u16,
             width: aw as u16,
             ..bottom
         });
         app.loop_button = Some(Rect {
-            x: rect.x + (hw + light_w + save_w) as u16,
+            x: rect.x + (hw + light_w + chan_w + save_w) as u16,
             width: ow as u16,
             ..bottom
         });
         app.bypass_button = Some(Rect {
-            x: rect.x + (hw + light_w + save_w + ow + 1) as u16,
+            x: rect.x + (hw + light_w + chan_w + save_w + ow + 1) as u16,
             width: xw as u16,
             ..bottom
         });
@@ -2142,6 +2160,7 @@ fn draw_help(f: &mut Frame, playing: bool) {
             ),
             ("D / ↓ AUD", "save just the audio to ~/Downloads as mp3"),
             ("y", "copy the link to the video"),
+            ("c", "open the video's channel (it keeps playing)"),
             ("o", "like, dislike or save to playlists (needs sign-in)"),
             ("- / + or − +", "picture darker / brighter, 20% to 200%"),
             (

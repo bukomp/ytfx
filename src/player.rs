@@ -173,6 +173,9 @@ pub struct Player {
     /// The video's page, which yt-dlp resolved the streams from.
     pub page: String,
     pub title: String,
+    /// The uploader's name and channel page, when the video's page names them.
+    pub channel: String,
+    pub channel_url: Option<String>,
     pub duration: Option<f64>,
     pub aspect: f64,
     video_src: Stream,
@@ -205,6 +208,8 @@ impl Player {
         let mut p = Player {
             page: info.page,
             title: info.title,
+            channel: info.channel,
+            channel_url: info.channel_url,
             duration: info.duration,
             aspect: info.aspect,
             video_src: info.video,

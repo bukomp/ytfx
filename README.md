@@ -113,6 +113,7 @@ Player:
 | `d` | Save the video to `~/Downloads` as mp4, at its sharpest resolution (also the `↓ VID` button in the HUD) |
 | `D` | Save just the audio to `~/Downloads` as mp3 (also the `↓ AUD` button in the HUD) |
 | `y` | Copy the link to the video |
+| `c` | Open the channel of the playing video's uploader in the browser, while the video keeps playing (also the `◉ CH` button in the HUD) |
 | `o` | Video menu: like, dislike, or save the playing video to playlists (needs sign-in) |
 | `r` / `R` | Resolution up / down (graphics renderer) |
 | `g` | Switch between pixel graphics and text blocks |
