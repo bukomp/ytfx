@@ -7,7 +7,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -26,6 +27,8 @@ static COPIES: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_auth(auth: Option<Auth>) {
     *AUTH.lock().unwrap_or_else(|e| e.into_inner()) = auth;
+    forget_browser_cookies();
+    warm_browser_cookies();
 }
 
 pub fn signed_in() -> bool {
@@ -77,16 +80,129 @@ pub(crate) fn browser_cookies(browser: &str) -> Result<String> {
     Ok(text)
 }
 
+/// Browser cookies younger than this are used as they are.
+const BROWSER_COOKIES_FRESH: Duration = Duration::from_secs(300);
+/// Older ones, up to this age, are still used while a fresh read runs in the background;
+/// past it a request waits for the read.
+const BROWSER_COOKIES_USABLE: Duration = Duration::from_secs(3600);
+
+/// A browser's youtube.com cookies, read once and shared by every yt-dlp run and
+/// YouTube API call. Reading the cookie store means decrypting every cookie the browser
+/// has (seconds of CPU for a well-used profile), which made each request that slow.
+struct BrowserJar {
+    browser: String,
+    read_at: Instant,
+    /// Netscape cookies.txt text, only youtube.com cookies.
+    text: String,
+}
+
+static BROWSER_JAR: Mutex<Option<BrowserJar>> = Mutex::new(None);
+/// Held while yt-dlp reads the browser, so requests at once share one read.
+static BROWSER_READ: Mutex<()> = Mutex::new(());
+static BROWSER_REFRESHING: AtomicBool = AtomicBool::new(false);
+
+/// The kept cookies of `browser` and their age.
+fn kept_browser_cookies(browser: &str) -> Option<(String, Duration)> {
+    let jar = BROWSER_JAR.lock().unwrap_or_else(|e| e.into_inner());
+    jar.as_ref()
+        .filter(|j| j.browser == browser)
+        .map(|j| (j.text.clone(), j.read_at.elapsed()))
+}
+
+/// Read `browser`'s youtube.com cookies and keep them.
+fn read_browser_cookies(browser: &str) -> Result<String> {
+    let text = youtube_only(&browser_cookies(browser)?);
+    *BROWSER_JAR.lock().unwrap_or_else(|e| e.into_inner()) = Some(BrowserJar {
+        browser: browser.to_string(),
+        read_at: Instant::now(),
+        text: text.clone(),
+    });
+    Ok(text)
+}
+
+/// `browser`'s youtube.com cookies as cookies.txt text, read from the browser at most
+/// once every few minutes.
+pub(crate) fn youtube_browser_cookies(browser: &str) -> Result<String> {
+    match kept_browser_cookies(browser) {
+        Some((text, age)) if age < BROWSER_COOKIES_FRESH => return Ok(text),
+        Some((text, age)) if age < BROWSER_COOKIES_USABLE => {
+            refresh_browser_cookies(browser);
+            return Ok(text);
+        }
+        _ => {}
+    }
+    let _reading = BROWSER_READ.lock().unwrap_or_else(|e| e.into_inner());
+    // Another request may have read them while this one waited.
+    match kept_browser_cookies(browser) {
+        Some((text, age)) if age < BROWSER_COOKIES_FRESH => Ok(text),
+        _ => read_browser_cookies(browser),
+    }
+}
+
+/// Read the browser's cookies again in the background, unless that already runs.
+fn refresh_browser_cookies(browser: &str) {
+    if BROWSER_REFRESHING.swap(true, Relaxed) {
+        return;
+    }
+    let browser = browser.to_string();
+    std::thread::spawn(move || {
+        {
+            let _reading = BROWSER_READ.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = kept_browser_cookies(&browser)
+                .is_some_and(|(_, age)| age < BROWSER_COOKIES_FRESH);
+            if !fresh {
+                let _ = read_browser_cookies(&browser);
+            }
+        }
+        BROWSER_REFRESHING.store(false, Relaxed);
+    });
+}
+
+/// When signed in through a browser, read its cookies in the background now, so the
+/// first request doesn't wait for that.
+pub fn warm_browser_cookies() {
+    if let Some(Auth::Browser(browser)) = auth() {
+        std::thread::spawn(move || {
+            let _ = youtube_browser_cookies(&browser);
+        });
+    }
+}
+
+/// Drop the kept browser cookies (YouTube refused them), so the next request reads the
+/// browser again.
+pub(crate) fn forget_browser_cookies() {
+    *BROWSER_JAR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The header and youtube.com cookie lines of a cookies.txt.
+fn youtube_only(text: &str) -> String {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    for line in text.lines() {
+        if cookie_key(line).is_some_and(|k| is_youtube_domain(k.0)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// yt-dlp saves its cookie jar back to the `--cookies` file when it exits (truncate and
 /// rewrite, no locking), so it never gets the saved file: each run reads a private copy
 /// that is deleted afterwards. Cookies YouTube refreshed during the run are merged back
 /// into the saved account file (see `save_back`), which keeps that session alive.
 pub(crate) struct CookieCopy {
     path: PathBuf,
-    /// The saved file the copy came from, when refreshed cookies should go back into it.
-    source: Option<PathBuf>,
+    /// Where cookies refreshed during the run go back to, if anywhere.
+    source: Option<SaveBack>,
     /// The copy's contents before yt-dlp ran.
     before: String,
+}
+
+enum SaveBack {
+    /// The account file ytfx manages.
+    File(PathBuf),
+    /// The kept cookies of this browser.
+    Browser(String),
 }
 
 /// Serializes merges into the saved cookie file between concurrent yt-dlp runs.
@@ -95,6 +211,18 @@ static SAVE_BACK: Mutex<()> = Mutex::new(());
 impl CookieCopy {
     fn new(src: &Path) -> Result<Self> {
         let data = fs::read(src).with_context(|| format!("can't read {}", src.display()))?;
+        // Only the account file ytfx manages gets updates; a --cookies file stays untouched.
+        let ours = crate::account::cookies_path().is_ok_and(|p| p == src);
+        Self::with(&data, ours.then(|| SaveBack::File(src.to_path_buf())))
+    }
+
+    /// A copy of the kept cookies of `browser`.
+    fn of_browser(browser: &str) -> Result<Self> {
+        let text = youtube_browser_cookies(browser)?;
+        Self::with(text.as_bytes(), Some(SaveBack::Browser(browser.to_string())))
+    }
+
+    fn with(data: &[u8], source: Option<SaveBack>) -> Result<Self> {
         let n = COPIES.fetch_add(1, Relaxed);
         let path =
             std::env::temp_dir().join(format!("ytfx-cookies-{}-{n}.txt", std::process::id()));
@@ -104,14 +232,12 @@ impl CookieCopy {
             .mode(0o600)
             .open(&path)
             .context("can't create a temporary cookie file")?;
-        // Only the account file ytfx manages gets updates; a --cookies file stays untouched.
-        let ours = crate::account::cookies_path().is_ok_and(|p| p == src);
         let copy = CookieCopy {
             path,
-            source: ours.then(|| src.to_path_buf()),
-            before: String::from_utf8_lossy(&data).into_owned(),
+            source,
+            before: String::from_utf8_lossy(data).into_owned(),
         };
-        f.write_all(&data)?;
+        f.write_all(data)?;
         Ok(copy)
     }
 
@@ -121,10 +247,22 @@ impl CookieCopy {
             return Ok(());
         };
         let after = String::from_utf8_lossy(&fs::read(&self.path)?).into_owned();
-        let _lock = SAVE_BACK.lock().unwrap_or_else(|e| e.into_inner());
-        let current = fs::read_to_string(source)?;
-        if let Some(merged) = merge_cookies(&current, &self.before, &after) {
-            crate::account::write_private(source, &merged)?;
+        match source {
+            SaveBack::File(source) => {
+                let _lock = SAVE_BACK.lock().unwrap_or_else(|e| e.into_inner());
+                let current = fs::read_to_string(source)?;
+                if let Some(merged) = merge_cookies(&current, &self.before, &after) {
+                    crate::account::write_private(source, &merged)?;
+                }
+            }
+            SaveBack::Browser(browser) => {
+                let mut jar = BROWSER_JAR.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(jar) = jar.as_mut().filter(|j| j.browser == *browser)
+                    && let Some(merged) = merge_cookies(&jar.text, &self.before, &after)
+                {
+                    jar.text = merged;
+                }
+            }
         }
         Ok(())
     }
@@ -227,7 +365,9 @@ pub(crate) fn yt_dlp_as(target: &str, signed_in: bool) -> Result<(Command, Optio
     if is_youtube_target(target) {
         match auth {
             Some(Auth::Browser(b)) => {
-                cmd.arg("--cookies-from-browser").arg(browser_spec(&b));
+                let c = CookieCopy::of_browser(&b)?;
+                cmd.arg("--cookies").arg(&c.path);
+                copy = Some(c);
             }
             Some(Auth::CookiesFile(src)) => {
                 let c = CookieCopy::new(&src)?;
@@ -863,11 +1003,16 @@ fn list_once(target: &str, limit: usize) -> Result<Vec<Entry>> {
             bail!("{msg}");
         }
         if stderr.contains("cookies are no longer valid") {
+            if let Some(Auth::Browser(b)) = auth() {
+                forget_browser_cookies();
+                bail!("YouTube says the {b} sign-in is no longer valid: try again");
+            }
             bail!("{COOKIES_ROTATED}");
         }
         if !out.status.success() {
             let err = last_line(&out.stderr);
             if err.contains("Login details are needed") || err.contains("Sign in to") {
+                forget_browser_cookies();
                 bail!("this needs a YouTube account: press L to sign in (or the sign-in expired)");
             }
             bail!("yt-dlp: {err}");
@@ -1243,6 +1388,22 @@ mod tests {
         assert!(cookie_read_error("ERROR: Item does not exist!").is_some());
         assert!(cookie_read_error("ERROR: Item is locked!").is_some());
         assert!(cookie_read_error("ERROR: Login details are needed").is_none());
+    }
+
+    #[test]
+    fn browser_cookies_are_trimmed_to_youtube() {
+        let all = "# Netscape HTTP Cookie File\n\
+            .youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\ta\n\
+            #HttpOnly_music.youtube.com\tFALSE\t/\tTRUE\t0\tPREF\tb\n\
+            .google.com\tTRUE\t/\tTRUE\t0\tSID\tsecret\n\
+            .evilyoutube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tevil\n\
+            # a comment\n";
+        assert_eq!(
+            youtube_only(all),
+            "# Netscape HTTP Cookie File\n\
+             .youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\ta\n\
+             #HttpOnly_music.youtube.com\tFALSE\t/\tTRUE\t0\tPREF\tb\n"
+        );
     }
 
     #[test]

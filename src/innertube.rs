@@ -20,9 +20,6 @@ const CLIENT_VERSION: &str = "2.20250925.01.00";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 /// Larger replies are refused (a playlist list is some tens of kilobytes).
 const MAX_REPLY: u64 = 4 << 20;
-/// How long cookies read from a browser are kept in memory, so that each action doesn't
-/// make yt-dlp open the browser's cookie store (and the keyring) again.
-const BROWSER_COOKIES_FOR: Duration = Duration::from_secs(300);
 /// YouTube's front page, which says who the cookies sign in as (about a megabyte).
 const MAX_PAGE: u64 = 16 << 20;
 /// How long that answer is kept.
@@ -176,13 +173,6 @@ struct Session {
     authorization: String,
 }
 
-/// (browser, read at, the Cookie header of its youtube.com cookies)
-static BROWSER_COOKIES: Mutex<Option<(String, Instant, String)>> = Mutex::new(None);
-
-fn forget_browser_cookies() {
-    *BROWSER_COOKIES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
 fn session() -> Result<Session> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -195,24 +185,13 @@ fn session() -> Result<Session> {
             youtube_cookies(&String::from_utf8_lossy(&data), now)
         }
         Some(Auth::Browser(browser)) => {
-            // Held while yt-dlp runs, so two actions at once read the browser once.
-            let mut cache = BROWSER_COOKIES.lock().unwrap_or_else(|e| e.into_inner());
-            match cache.as_ref() {
-                Some((b, at, kept)) if *b == browser && at.elapsed() < BROWSER_COOKIES_FOR => {
-                    parse_header(kept)
-                }
-                _ => {
-                    let found = youtube_cookies(&youtube::browser_cookies(&browser)?, now);
-                    *cache = Some((browser, Instant::now(), header(&found)));
-                    found
-                }
-            }
+            youtube_cookies(&youtube::youtube_browser_cookies(&browser)?, now)
         }
     };
     let value = |name: &str| cookies.iter().find(|c| c.0 == name).map(|c| c.1.as_str());
     let sapisid = value("SAPISID").or_else(|| value("__Secure-3PAPISID"));
     let Some(sapisid) = sapisid else {
-        forget_browser_cookies();
+        youtube::forget_browser_cookies();
         bail!("the youtube.com cookies are not signed in: press L to sign in again");
     };
     // One hash per cookie YouTube may check, as its own web client sends them.
@@ -267,14 +246,6 @@ fn youtube_cookies(text: &str, now: u64) -> Vec<(String, String)> {
 fn header(cookies: &[(String, String)]) -> String {
     let pairs: Vec<String> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
     pairs.join("; ")
-}
-
-fn parse_header(header: &str) -> Vec<(String, String)> {
-    header
-        .split("; ")
-        .filter_map(|pair| pair.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
 }
 
 /// `<time>_<sha1 of "time cookie origin">`, YouTube's proof that the caller can read the cookie.
@@ -458,7 +429,7 @@ fn post(endpoint: &str, mut body: Value) -> Result<Value> {
         "200" => Err(anyhow!("unexpected reply from YouTube")),
         "000" => Err(anyhow!("couldn't reach YouTube")),
         code @ ("401" | "403") => {
-            forget_browser_cookies();
+            youtube::forget_browser_cookies();
             Err(anyhow!(
                 "YouTube refused the sign-in ({code}): it may have expired, press L to sign in again"
             ))
@@ -564,7 +535,6 @@ mod tests {
         let cookies = youtube_cookies(text, 1_700_000_000);
         let line = header(&cookies);
         assert_eq!(line, "SAPISID=abc/def; LOGIN_INFO=xyz");
-        assert_eq!(parse_header(&line), cookies);
     }
 
     #[test]
